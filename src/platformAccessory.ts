@@ -5,14 +5,24 @@ import type { SalusSQ610HomebridgePlatform } from './platform';
 import type { DeviceWithProps, SalusConnect } from './SalusConnect';
 import { getKnownProperties, isEnumValue, Props } from './SalusConnect';
 
+/** Time in ms the gateway needs until a written setpoint shows up in the values it returns. */
+export const SETTLE_TIME = 10_000;
+
+// has to be allowed in all modes, it is the frost protection temperature in standby
+const LOWEST_SETPOINT = 5;
+
 export class SalusSQ610Accessory {
   private service: Service;
+  private batteryService?: Service;
 
   private device?: DeviceWithProps;
   private latestKnownProps?: ReturnType<typeof getKnownProperties>;
   private reachable = true;
   // the online status returns about 15s before the current values do
   private awaitingFreshValues = false;
+  // the setpoint in values that were read before this time is outdated
+  private settledAt = 0;
+  private activeErrors = '';
 
   constructor(
     private readonly platform: SalusSQ610HomebridgePlatform,
@@ -20,8 +30,7 @@ export class SalusSQ610Accessory {
     private readonly salusConnect: SalusConnect,
   ) {
     this.accessory.getService(this.platform.Service.AccessoryInformation)!
-      .setCharacteristic(this.platform.Characteristic.Manufacturer, 'Salus')
-      .setCharacteristic(this.platform.Characteristic.SerialNumber, this.accessory.UUID);
+      .setCharacteristic(this.platform.Characteristic.Manufacturer, 'Salus');
 
     this.service = this.accessory.getService(this.platform.Service.Thermostat)
       || this.accessory.addService(this.platform.Service.Thermostat, 'Thermostat', 'thermostat');
@@ -34,7 +43,7 @@ export class SalusSQ610Accessory {
       minStep: 0.1,
     });
     this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature).setProps({
-      minValue: 0,
+      minValue: LOWEST_SETPOINT,
       maxValue: 40,
       minStep: 0.5,
     }).onSet(this.onTargetTemperatureSet.bind(this));
@@ -42,14 +51,13 @@ export class SalusSQ610Accessory {
       perms: [this.platform.api.hap.Perms.PAIRED_READ, this.platform.api.hap.Perms.NOTIFY]});
   }
 
-  /** Takes over the state of the latest gateway poll. */
-  update(device: DeviceWithProps) {
+  /** Takes over the state of a gateway poll that was started at `readAt`. */
+  update(device: DeviceWithProps, readAt: number) {
     if (this.device?.device.deviceName !== device.device.deviceName) {
       this.service.setCharacteristic(this.platform.Characteristic.Name, device.device.deviceName);
     }
-    this.accessory.getService(this.platform.Service.AccessoryInformation)!
-      .setCharacteristic(this.platform.Characteristic.Model, device.device.modelIdentifier);
     this.device = device;
+    this.updateInformation(device);
 
     if (device.props[Props.OnlineStatus] === 0) {
       this.setUnreachable('the gateway reports it as offline');
@@ -63,7 +71,51 @@ export class SalusSQ610Accessory {
       this.reachable = true;
       this.platform.log.info(`[${this.accessory.displayName}] is reachable again`);
     }
-    this.updateValues(device.props);
+    this.updateValues(device.props, readAt >= this.settledAt);
+    this.updateBattery(device);
+    this.logErrors(device);
+  }
+
+  private updateInformation({ device, props }: DeviceWithProps) {
+    const information = this.accessory.getService(this.platform.Service.AccessoryInformation)!
+      .setCharacteristic(this.platform.Characteristic.Model, device.modelIdentifier)
+      .setCharacteristic(this.platform.Characteristic.SerialNumber, device.uniID);
+    // e.g. 00000047, HomeKit only accepts numbers
+    const firmware = String(props[Props.FirmwareVersion] ?? '');
+    if (/^\d+$/.test(firmware)) {
+      information.setCharacteristic(this.platform.Characteristic.FirmwareRevision, String(Number(firmware)));
+    }
+  }
+
+  private updateBattery({ device, props }: DeviceWithProps) {
+    const level = props[Props.BatteryLevel];
+    // wired models don't have a battery
+    if (!/RF/i.test(device.modelIdentifier) || typeof level !== 'number') {
+      return;
+    }
+    const { Battery } = this.platform.Service;
+    const { StatusLowBattery } = this.platform.Characteristic;
+    this.batteryService ??= this.accessory.getService(Battery) || this.accessory.addService(Battery, 'Battery', 'battery');
+    this.batteryService.getCharacteristic(StatusLowBattery).updateValue(
+      level <= 1 || props[Props.BatteryError] === 1
+        ? StatusLowBattery.BATTERY_LEVEL_LOW
+        : StatusLowBattery.BATTERY_LEVEL_NORMAL,
+    );
+  }
+
+  /** Logs the error codes of the thermostat whenever they change. */
+  private logErrors({ props }: DeviceWithProps) {
+    const errors = Object.keys(props)
+      .filter(key => /^Error\d+$/.test(key) && props[key] === 1)
+      .sort()
+      .map(key => key === Props.BatteryError ? `${key} (battery low)` : key)
+      .join(', ');
+    if (errors && errors !== this.activeErrors) {
+      this.platform.log.warn(`[${this.accessory.displayName}] reports: ${errors}`);
+    } else if (!errors && this.activeErrors) {
+      this.platform.log.info(`[${this.accessory.displayName}] no longer reports an error`);
+    }
+    this.activeErrors = errors;
   }
 
   /** Shows "No Response" in Apple Home until there are fresh values. */
@@ -74,7 +126,7 @@ export class SalusSQ610Accessory {
     this.reachable = false;
     this.awaitingFreshValues = true;
     const error = this.hapError('SERVICE_COMMUNICATION_FAILURE');
-    for (const characteristic of this.service.characteristics) {
+    for (const characteristic of [...this.service.characteristics, ...this.batteryService?.characteristics ?? []]) {
       if (characteristic.UUID !== this.platform.Characteristic.Name.UUID) {
         characteristic.updateValue(error);
       }
@@ -102,6 +154,8 @@ export class SalusSQ610Accessory {
     const temperature = Math.round(Number(value) * 2) / 2;
     try {
       await Promise.all(props.map(prop => this.salusConnect.setProperty(device, prop, temperature * 100)));
+      this.settledAt = Date.now() + SETTLE_TIME;
+      this.platform.refreshAfterWrite();
     } catch (e) {
       this.platform.log.error(`[${name}] could not set the temperature: ${e instanceof Error ? e.message : e}`);
       throw this.hapError('SERVICE_COMMUNICATION_FAILURE');
@@ -127,7 +181,7 @@ export class SalusSQ610Accessory {
     }
   }
 
-  private updateValues(allProps: DeviceWithProps['props']) {
+  private updateValues(allProps: DeviceWithProps['props'], setpointSettled: boolean) {
 
     const props = getKnownProperties(allProps);
     this.latestKnownProps = props;
@@ -140,9 +194,9 @@ export class SalusSQ610Accessory {
     );
     const holdType = props.HoldType as HoldType | undefined;
     // Current
-    if (props.LocalTemperature_x100) {
+    if (typeof props.LocalTemperature_x100 === 'number') {
       this.service.getCharacteristic(this.platform.Characteristic.CurrentTemperature)
-        .updateValue(parseInt(`${props.LocalTemperature_x100}`) / 100);
+        .updateValue(props.LocalTemperature_x100 / 100);
     }
 
     if (isEnumValue(RunningState, props.RunningState)) {
@@ -168,9 +222,14 @@ export class SalusSQ610Accessory {
     }
 
     // Target
-    if (props.HeatingSetpoint_x100) {
-      this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature)
-        .updateValue(parseInt(`${props.HeatingSetpoint_x100}`) / 100);
+    const cooling = props.SystemMode === SystemMode.Cool;
+    this.updateLimits(
+      cooling ? props.MinCoolSetpoint_x100 : props.MinHeatSetpoint_x100,
+      cooling ? props.MaxCoolSetpoint_x100 : props.MaxHeatSetpoint_x100,
+    );
+    const setpoint = cooling ? props.CoolingSetpoint_x100 : props.HeatingSetpoint_x100;
+    if (typeof setpoint === 'number' && setpointSettled) {
+      this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature).updateValue(setpoint / 100);
     }
     if (isEnumValue(SystemMode, props.SystemMode)) {
       const state = (() => {
@@ -191,6 +250,24 @@ export class SalusSQ610Accessory {
         }
       })();
       this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).updateValue(state);
+    }
+  }
+
+  /** Uses the limits of the device, they differ between heating and cooling. */
+  private updateLimits(min: CharacteristicValue | undefined, max: CharacteristicValue | undefined) {
+    if (typeof min !== 'number' || typeof max !== 'number' || min >= max) {
+      return;
+    }
+    const target = this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature);
+    const minValue = Math.min(min / 100, LOWEST_SETPOINT);
+    const maxValue = max / 100;
+    if (target.props.minValue !== minValue || target.props.maxValue !== maxValue) {
+      // a value outside of the new limits would be logged as a warning
+      const clamped = Math.min(maxValue, Math.max(minValue, Number(target.value)));
+      if (clamped !== target.value) {
+        target.updateValue(clamped);
+      }
+      target.setProps({ minValue, maxValue });
     }
   }
 }

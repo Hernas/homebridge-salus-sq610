@@ -19,6 +19,8 @@ export enum SystemMode {
 export enum HoldType {
     StandBy = 7,
     Hold = 2,
+    /** Overridden until the next switching point of the schedule, e.g. by setting the temperature in Apple Home. */
+    TemporaryHold = 1,
     Auto = 0
 }
 

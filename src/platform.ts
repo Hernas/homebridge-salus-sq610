@@ -1,7 +1,7 @@
 import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
-import { SalusSQ610Accessory } from './platformAccessory';
+import { SalusSQ610Accessory, SETTLE_TIME } from './platformAccessory';
 import type { DeviceWithProps } from './SalusConnect';
 import { SalusConnect } from './SalusConnect';
 
@@ -9,6 +9,9 @@ import { SalusConnect } from './SalusConnect';
 const UNREACHABLE_AFTER = 3;
 // polls in a row a thermostat has to be missing until it is removed, that also deletes its room and automations in Apple Home
 const REMOVE_AFTER = 10;
+
+// a poll that is triggered by a write waits a bit longer than the values need to settle
+const REFRESH_AFTER_WRITE = SETTLE_TIME + 500;
 
 /**
  * HomebridgePlatform
@@ -31,6 +34,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   private salusConnect?: SalusConnect;
   private pollTimer?: ReturnType<typeof setTimeout>;
   private pollRunning = false;
+  private refreshAt?: number;
   private failedPolls = 0;
   // number of successful polls in a row without the accessory, by accessory UUID
   private readonly missingPolls = new Map<string, number>();
@@ -88,21 +92,41 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     }
     clearTimeout(this.pollTimer);
     this.pollRunning = true;
+    const readAt = Date.now();
+    if (this.refreshAt && this.refreshAt <= readAt) {
+      this.refreshAt = undefined;
+    }
     try {
       const devices = await this.salusConnect.getDevices();
       if (devices.length === 0) {
         throw new Error('the gateway did not return any thermostats');
       }
       this.failedPolls = 0;
-      this.handleDevices(this.salusConnect, devices);
+      this.handleDevices(this.salusConnect, devices, readAt);
     } catch (e) {
       this.handleFailedPoll(e);
     } finally {
       this.pollRunning = false;
-      if (!this.stopped) {
-        this.pollTimer = setTimeout(() => this.poll(), (this.config.refreshTime ?? 15) * 1000);
-      }
+      this.scheduleNextPoll();
     }
+  }
+
+  /** Reads the values again as soon as the gateway had the time to apply a change. */
+  refreshAfterWrite() {
+    this.refreshAt = Date.now() + REFRESH_AFTER_WRITE;
+    if (!this.pollRunning) {
+      this.scheduleNextPoll();
+    }
+  }
+
+  private scheduleNextPoll() {
+    clearTimeout(this.pollTimer);
+    if (this.stopped) {
+      return;
+    }
+    const refreshTime = (this.config.refreshTime ?? 15) * 1000;
+    const delay = this.refreshAt ? Math.min(refreshTime, Math.max(0, this.refreshAt - Date.now())) : refreshTime;
+    this.pollTimer = setTimeout(() => this.poll(), delay);
   }
 
   private handleFailedPoll(e: unknown) {
@@ -116,21 +140,21 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     }
   }
 
-  private handleDevices(salusConnect: SalusConnect, devices: DeviceWithProps[]) {
+  private handleDevices(salusConnect: SalusConnect, devices: DeviceWithProps[], readAt: number) {
     for (const device of devices) {
       const uuid = this.uuidOf(device);
       const { deviceName } = device.device;
       this.missingPolls.delete(uuid);
       const accessory = this.accessories.find(accessory => accessory.UUID === uuid);
       if (!accessory) {
-        this.addAccessory(salusConnect, uuid, device);
+        this.addAccessory(salusConnect, uuid, device, readAt);
         continue;
       }
       if (accessory.displayName !== deviceName) {
         accessory.updateDisplayName(deviceName);
         this.api.updatePlatformAccessories([accessory]);
       }
-      this.thermostats.get(uuid)?.update(device);
+      this.thermostats.get(uuid)?.update(device, readAt);
     }
 
     const presentUUIDs = new Set(devices.map(device => this.uuidOf(device)));
@@ -143,11 +167,11 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     return this.api.hap.uuid.generate(device.device.uniID);
   }
 
-  private addAccessory(salusConnect: SalusConnect, uuid: string, device: DeviceWithProps) {
+  private addAccessory(salusConnect: SalusConnect, uuid: string, device: DeviceWithProps, readAt: number) {
     this.log.info('Adding new accessory:', device.device.deviceName);
     const accessory = new this.api.platformAccessory(device.device.deviceName, uuid);
     const thermostat = new SalusSQ610Accessory(this, accessory, salusConnect);
-    thermostat.update(device);
+    thermostat.update(device, readAt);
     this.thermostats.set(uuid, thermostat);
     this.accessories.push(accessory);
     this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
