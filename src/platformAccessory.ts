@@ -1,6 +1,6 @@
 import type { API, Characteristic, PlatformAccessory, Service } from 'homebridge';
 import { ThermostatError } from './errors';
-import type { SetpointLimits, Thermostat, ThermostatState, ThermostatView } from './Thermostat';
+import type { Mode, SetpointLimits, Thermostat, ThermostatState, ThermostatView } from './Thermostat';
 
 /** Shows a thermostat in HomeKit. */
 export class SalusSQ610Accessory implements ThermostatView {
@@ -8,6 +8,8 @@ export class SalusSQ610Accessory implements ThermostatView {
   private readonly Characteristic: typeof Characteristic;
   private readonly service: Service;
   private batteryService?: Service;
+  // the values of TargetHeatingCoolingState
+  private readonly modes: Mode[] = ['off', 'heat', 'cool', 'auto'];
 
   constructor(
     private readonly api: API,
@@ -27,14 +29,15 @@ export class SalusSQ610Accessory implements ThermostatView {
     this.service.getCharacteristic(TargetTemperature)
       .setProps({ minValue: 5, maxValue: 40, minStep: 0.5 })
       .onSet(value => this.write(() => this.thermostat.setTemperature(Number(value) * 100)));
-    this.service.getCharacteristic(TargetHeatingCoolingState).setProps({
-      perms: [api.hap.Perms.PAIRED_READ, api.hap.Perms.NOTIFY],
-    });
+    this.service.getCharacteristic(TargetHeatingCoolingState)
+      // versions before 3.1.0 cached it as read-only
+      .setProps({ perms: [api.hap.Perms.PAIRED_READ, api.hap.Perms.PAIRED_WRITE, api.hap.Perms.NOTIFY] })
+      .onSet(value => this.write(() => this.thermostat.setMode(this.modes[Number(value)])));
   }
 
   update(state: ThermostatState) {
     const {
-      CurrentHeatingCoolingState, CurrentRelativeHumidity, CurrentTemperature, TargetHeatingCoolingState, TargetTemperature,
+      CurrentHeatingCoolingState, CurrentRelativeHumidity, CurrentTemperature, TargetTemperature,
     } = this.Characteristic;
     this.updateInformation(state);
 
@@ -55,14 +58,8 @@ export class SalusSQ610Accessory implements ThermostatView {
     if (setpoint !== undefined) {
       this.service.getCharacteristic(TargetTemperature).updateValue(setpoint / 100);
     }
-    if (state.mode) {
-      const values = {
-        off: TargetHeatingCoolingState.OFF,
-        heat: TargetHeatingCoolingState.HEAT,
-        cool: TargetHeatingCoolingState.COOL,
-        auto: TargetHeatingCoolingState.AUTO,
-      };
-      this.service.getCharacteristic(TargetHeatingCoolingState).updateValue(values[state.mode]);
+    if (state.mode && state.activeMode) {
+      this.updateMode(state.mode, state.activeMode);
     }
     this.updateBattery(state.lowBattery);
   }
@@ -101,6 +98,24 @@ export class SalusSQ610Accessory implements ThermostatView {
     if (this.service.getCharacteristic(Name).value !== state.name) {
       this.service.setCharacteristic(Name, state.name);
     }
+  }
+
+  /** Only offers "Off" and the mode that is selected by the wiring center. */
+  private updateMode(mode: Mode, activeMode: Mode) {
+    const target = this.service.getCharacteristic(this.Characteristic.TargetHeatingCoolingState);
+    const value = this.modes.indexOf(mode);
+    const validValues = [...new Set([0, this.modes.indexOf(activeMode)])];
+    const current = target.props.validValues;
+    if (JSON.stringify(current) === JSON.stringify(validValues)) {
+      target.updateValue(value);
+      return;
+    }
+    // the value has to be valid before and after the change
+    if (current) {
+      target.setProps({ validValues: [...new Set([...current, ...validValues])].sort() });
+    }
+    target.updateValue(value);
+    target.setProps({ validValues });
   }
 
   private updateBattery(low: boolean | undefined) {

@@ -56,11 +56,6 @@ describe('modes', () => {
     expect(await test.read(device, TargetTemperature)).toBe(5);
   });
 
-  it('does not allow Apple Home to change the mode', async () => {
-    const device = await launchWith({});
-    expect(test.characteristic(device, TargetHeatingCoolingState).props.perms).not.toContain(hap.Perms.PAIRED_WRITE);
-  });
-
   it('shows 0 °C', async () => {
     const device = await launchWith({ LocalTemperature_x100: 0 });
     expect(await test.read(device, CurrentTemperature)).toBe(0);
@@ -88,7 +83,7 @@ describe('battery', () => {
 });
 
 describe('after a write', () => {
-  it('ignores the old setpoint for 10s but takes over other values', async () => {
+  it('ignores the old setpoint for 20s but takes over other values', async () => {
     const device = await launchWith({});
     await test.write(device, TargetTemperature, 21);
     device.sIT600TH.LocalTemperature_x100 = 1900;
@@ -97,17 +92,17 @@ describe('after a write', () => {
     expect(await test.read(device, CurrentTemperature)).toBe(19);
 
     const now = Date.now();
-    jest.spyOn(Date, 'now').mockReturnValue(now + 10_500);
+    jest.spyOn(Date, 'now').mockReturnValue(now + 20_500);
     await test.poll();
     expect(await test.read(device, TargetTemperature)).toBe(18);
   });
 
-  it('reads the values again after about 10s', async () => {
+  it('reads the values again after about 20s', async () => {
     const device = await launchWith({});
     const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
     await test.write(device, TargetTemperature, 21);
     const delays = setTimeoutSpy.mock.calls.map(([, delay]) => delay!);
-    expect(delays.some(delay => delay > 10_000 && delay <= 10_500)).toBe(true);
+    expect(delays.some(delay => delay > 20_000 && delay <= 20_500)).toBe(true);
   });
 });
 

@@ -2,7 +2,7 @@ import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformCon
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { SalusSQ610Accessory } from './platformAccessory';
-import { SETTLE_TIME, Thermostat } from './Thermostat';
+import { Thermostat } from './Thermostat';
 import type { DeviceWithProps } from './SalusConnect';
 import { SalusConnect } from './SalusConnect';
 
@@ -13,9 +13,6 @@ const MIN_REFRESH_TIME = 15; // seconds
 const UNREACHABLE_AFTER = 3;
 // polls in a row a thermostat has to be missing until it is removed, that also deletes its room and automations in Apple Home
 const REMOVE_AFTER = 10;
-
-// a poll that is triggered by a write waits a bit longer than the values need to settle
-const REFRESH_AFTER_WRITE = SETTLE_TIME + 500;
 
 /**
  * HomebridgePlatform
@@ -36,7 +33,8 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   private salusConnect?: SalusConnect;
   private pollTimer?: ReturnType<typeof setTimeout>;
   private pollRunning = false;
-  private refreshAt?: number;
+  // times of additional polls after a write
+  private refreshAt: number[] = [];
   private failedPolls = 0;
   // number of successful polls in a row without the accessory, by accessory UUID
   private readonly missingPolls = new Map<string, number>();
@@ -113,9 +111,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     clearTimeout(this.pollTimer);
     this.pollRunning = true;
     const readAt = Date.now();
-    if (this.refreshAt && this.refreshAt <= readAt) {
-      this.refreshAt = undefined;
-    }
+    this.refreshAt = this.refreshAt.filter(time => time > readAt);
     try {
       const devices = await this.salusConnect.getDevices();
       if (devices.length === 0) {
@@ -131,9 +127,10 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     }
   }
 
-  /** Reads the values again as soon as the gateway had the time to apply a change. */
-  private refreshAfterWrite() {
-    this.refreshAt = Date.now() + REFRESH_AFTER_WRITE;
+  /** Requests additional polls after the given times in ms, they replace the ones of an earlier write. */
+  private refreshAfter(...delays: number[]) {
+    // a bit later, so the values that are read then count as settled
+    this.refreshAt = delays.map(delay => Date.now() + delay + 500);
     if (!this.pollRunning) {
       this.scheduleNextPoll();
     }
@@ -145,7 +142,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
       return;
     }
     const refreshTime = this.refreshTime * 1000;
-    const delay = this.refreshAt ? Math.min(refreshTime, Math.max(0, this.refreshAt - Date.now())) : refreshTime;
+    const delay = Math.max(0, Math.min(refreshTime, ...this.refreshAt.map(time => time - Date.now())));
     this.pollTimer = setTimeout(() => this.poll(), delay);
   }
 
@@ -196,7 +193,17 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   }
 
   private addThermostat(salusConnect: SalusConnect, accessory: PlatformAccessory): Thermostat {
-    const thermostat = new Thermostat(accessory.displayName, this.log, salusConnect, () => this.refreshAfterWrite());
+    const thermostat = new Thermostat({
+      name: accessory.displayName,
+      log: this.log,
+      salusConnect,
+      refreshAfter: (...delays) => this.refreshAfter(...delays),
+      permanentHold: accessory.context.permanentHold,
+      onPermanentHoldChange: hold => {
+        accessory.context.permanentHold = hold;
+        this.api.updatePlatformAccessories([accessory]);
+      },
+    });
     thermostat.views.push(new SalusSQ610Accessory(this.api, accessory, thermostat));
     this.thermostats.set(accessory.UUID, thermostat);
     return thermostat;

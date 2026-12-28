@@ -3,9 +3,15 @@ import { HoldType, RunningState, SystemMode } from './consts';
 import { ThermostatError } from './errors';
 import type { DeviceProps, DeviceWithProps, SalusConnect } from './SalusConnect';
 import { Props } from './SalusConnect';
+import { RequestQueue } from './RequestQueue';
 
-/** Time in ms the gateway needs until a written setpoint shows up in the values it returns. */
-export const SETTLE_TIME = 10_000;
+/**
+ * Time in ms until the gateway reliably returns written values. It shows them at once, but then repeats old values of
+ * the thermostat for up to 15s if several changes follow each other.
+ */
+export const SETTLE_TIME = 20_000;
+// after switching on, the setpoint of the schedule is already known before everything has settled
+const FIRST_REFRESH = 5_000;
 
 // has to be allowed in all modes, it is the frost protection temperature in standby
 const LOWEST_SETPOINT = 500;
@@ -38,6 +44,22 @@ export interface ThermostatState {
   lowBattery?: boolean;
 }
 
+/** A permanent setpoint, it is restored when the thermostat is switched on again. */
+export interface PermanentHold {
+  systemMode: number;
+  setpoint: number;
+}
+
+export interface ThermostatOptions {
+  name: string;
+  log: Logger;
+  salusConnect: SalusConnect;
+  /** Requests polls after the given times in ms. */
+  refreshAfter: (...delays: number[]) => void;
+  permanentHold?: PermanentHold;
+  onPermanentHoldChange?: (hold: PermanentHold | undefined) => void;
+}
+
 /** Shows a thermostat in HomeKit or Matter. */
 export interface ThermostatView {
   update(state: ThermostatState): void;
@@ -52,16 +74,25 @@ export class Thermostat {
   private reachable = true;
   // the online status returns about 15s before the current values do
   private awaitingFreshValues = false;
-  // the setpoint in values that were read before this time is outdated
+  // the hold type and setpoints in values that were read before this time may be outdated
   private settledAt = 0;
+  // false after returning to the schedule, its setpoint has to be read first
+  private setpointKnown = true;
+  private permanentHold?: PermanentHold;
+  // changes are made one after another
+  private readonly changes = new RequestQueue();
   private activeErrors = '';
 
-  constructor(
-    private name: string,
-    private readonly log: Logger,
-    private readonly salusConnect: SalusConnect,
-    private readonly refreshAfterWrite: () => void,
-  ) {}
+  private name: string;
+  private readonly log: Logger;
+  private readonly salusConnect: SalusConnect;
+
+  constructor(private readonly options: ThermostatOptions) {
+    this.name = options.name;
+    this.log = options.log;
+    this.salusConnect = options.salusConnect;
+    this.permanentHold = options.permanentHold;
+  }
 
   /** Takes over the state of a gateway poll that was started at `readAt`. */
   update(device: DeviceWithProps, readAt: number) {
@@ -83,6 +114,8 @@ export class Thermostat {
     }
     if (previous && readAt < this.settledAt) {
       this.keepWrittenValues(previous, device.props);
+    } else {
+      this.rememberPermanentHold(device.props);
     }
     this.log.debug(`Updating values [${this.name}]\n${JSON.stringify(device.props, Object.values(Props), 4)}`);
     this.updateViews();
@@ -100,6 +133,49 @@ export class Thermostat {
 
   /** Changes the setpoint of the current mode. */
   async setTemperature(value: number) {
+    // a scene can switch the thermostat on and set the temperature at once, the mode has to be first
+    await new Promise(resolve => setImmediate(resolve));
+    return this.changes.add(() => this.writeTemperature(value));
+  }
+
+  /**
+   * Switches the thermostat to standby and back on. It can't change between heating and cooling, that is up to the
+   * switch of the wiring center.
+   */
+  async setMode(mode: Mode) {
+    return this.changes.add(() => this.writeMode(mode));
+  }
+
+  private async writeMode(mode: Mode) {
+    const { device, props } = this.getReachableDevice();
+    const activeMode = this.getActiveMode(props);
+    if (mode !== 'off' && mode !== activeMode) {
+      throw this.reject('not-allowed', `can't be set to '${mode}', the wiring center is set to '${activeMode}'`);
+    }
+    if (mode === this.getMode(props)) {
+      return; // writing would end a temporary or permanent hold
+    }
+
+    const { systemMode, setpoint } = this.permanentHold ?? {};
+    const restore = mode !== 'off' && mode !== 'auto' && setpoint !== undefined && systemMode === props[Props.SystemMode];
+    const holdType = mode === 'off' ? HoldType.StandBy : restore ? HoldType.Hold : HoldType.Auto;
+    try {
+      await this.salusConnect.setProperty(device, Props.SetHoldType, holdType);
+      if (restore) {
+        // has to be second, otherwise the thermostat replaces it with its own setpoint
+        await this.salusConnect.setProperty(device, mode === 'cool' ? Props.SetCoolingSetpoint : Props.SetHeatingSetpoint, setpoint);
+      }
+    } catch (e) {
+      this.log.error(`[${this.name}] could not set the mode: ${e instanceof Error ? e.message : e}`);
+      this.settledAt = 0;
+      this.options.refreshAfter(FIRST_REFRESH);
+      throw new ThermostatError('unreachable', 'the gateway did not accept the change');
+    }
+    const newSetpoint = mode === 'off' ? LOWEST_SETPOINT : restore ? setpoint : undefined;
+    this.wrote({ [Props.HoldType]: holdType, ...this.bothSetpoints(newSetpoint) }, FIRST_REFRESH);
+  }
+
+  private async writeTemperature(value: number) {
     const { device, props } = this.getReachableDevice();
     const setpoints = this.getWritableSetpoints(props);
     if (setpoints.length === 0) {
@@ -112,20 +188,47 @@ export class Thermostat {
       this.log.error(`[${this.name}] could not set the temperature: ${e instanceof Error ? e.message : e}`);
       throw new ThermostatError('unreachable', 'the gateway did not accept the change');
     }
-    this.wrote({ [Props.HeatingSetpoint]: setpoint, [Props.CoolingSetpoint]: setpoint });
+    // the change ends at the next switching point of the schedule, unless the thermostat is in permanent hold
+    const holdType = props.HoldType === HoldType.Hold ? HoldType.Hold : HoldType.TemporaryHold;
+    this.wrote({ [Props.HoldType]: holdType, ...this.bothSetpoints(setpoint) });
   }
 
   /** Takes over written values at once and reads them again when the gateway had the time to apply them. */
-  private wrote(values: DeviceProps) {
+  private wrote(values: DeviceProps, ...refreshAfter: number[]) {
     Object.assign(this.device!.props, values);
+    this.setpointKnown = Props.HeatingSetpoint in values;
     this.settledAt = Date.now() + SETTLE_TIME;
-    this.refreshAfterWrite();
+    this.options.refreshAfter(...refreshAfter, SETTLE_TIME);
     this.updateViews();
   }
 
+  private bothSetpoints(setpoint: number | undefined): DeviceProps {
+    return setpoint === undefined ? {} : { [Props.HeatingSetpoint]: setpoint, [Props.CoolingSetpoint]: setpoint };
+  }
+
+  /** Replaces outdated values of the gateway with the ones that were written. */
   private keepWrittenValues(written: DeviceProps, props: DeviceProps) {
-    for (const prop of [Props.HeatingSetpoint, Props.CoolingSetpoint]) {
-      props[prop] = written[prop];
+    // back on the schedule, its setpoint is only known by the thermostat
+    const takeSetpoint = !this.setpointKnown && props.HoldType === written.HoldType;
+    if (!takeSetpoint) {
+      props[Props.HeatingSetpoint] = written[Props.HeatingSetpoint];
+      props[Props.CoolingSetpoint] = written[Props.CoolingSetpoint];
+    }
+    props.HoldType = written.HoldType;
+  }
+
+  /** Remembers a permanent hold while the thermostat is on, also if it is switched off at the device later. */
+  private rememberPermanentHold(props: DeviceProps) {
+    if (this.getMode(props) === 'off') {
+      return;
+    }
+    const setpoint = props[this.getActiveMode(props) === 'cool' ? Props.CoolingSetpoint : Props.HeatingSetpoint];
+    const hold = props.HoldType === HoldType.Hold && typeof setpoint === 'number'
+      ? { systemMode: props[Props.SystemMode], setpoint }
+      : undefined;
+    if (hold?.setpoint !== this.permanentHold?.setpoint || hold?.systemMode !== this.permanentHold?.systemMode) {
+      this.permanentHold = hold;
+      this.options.onPermanentHoldChange?.(hold);
     }
   }
 
