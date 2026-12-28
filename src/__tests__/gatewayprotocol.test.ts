@@ -63,7 +63,6 @@ describe('getFrame33Trailer', () => {
   });
 });
 
-// nock can't intercept these as it tries to parse the binary request body as JSON
 function startGateway(handler: (body: Buffer) => Buffer): Promise<{ server: http.Server; salus: SalusConnect }> {
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -71,9 +70,8 @@ function startGateway(handler: (body: Buffer) => Buffer): Promise<{ server: http
     req.on('end', () => res.end(handler(Buffer.concat(chunks))));
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
-    const salus = new SalusConnect({ip_address: '127.0.0.1', eu_id, thermostatModels});
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (salus as any).port = (server.address() as AddressInfo).port;
+    const { port } = server.address() as AddressInfo;
+    const salus = new SalusConnect({ip_address: `127.0.0.1:${port}`, eu_id, thermostatModels});
     resolve({ server, salus });
   }));
 }

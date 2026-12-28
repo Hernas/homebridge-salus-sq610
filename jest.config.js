@@ -10,8 +10,8 @@ module.exports = {
   testEnvironment: 'node',
   testMatch: ['<rootDir>/src/__tests__/**/*.test.ts'],
   transform: { '^.+\\.[tj]s$': transform },
-  // hap-nodejs is only published as an ES module, transpile it so the tests can use the real services
-  transformIgnorePatterns: ['/node_modules/(?!@homebridge/)'],
+  // homebridge and hap-nodejs are only published as ES modules, transpile them so the tests can use the real services
+  transformIgnorePatterns: ['/node_modules/(?!(@homebridge|homebridge)/)'],
   moduleNameMapper: {
     'libraryVersion\\.js$': '<rootDir>/src/__tests__/helpers/libraryVersion.ts',
   },

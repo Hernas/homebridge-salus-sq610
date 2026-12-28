@@ -1,150 +1,75 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import type { API, Logger, PlatformAccessory, PlatformConfig } from 'homebridge';
-import { SalusSQ610HomebridgePlatform } from '../platform';
-import { PLATFORM_NAME, PLUGIN_NAME } from '../settings';
-import nock from 'nock';
 import fs from 'fs';
+import { AesCbcProtocol } from '../GatewayProtocol';
+import { thermostat, wiringCenter } from './helpers/devices';
+import { EU_ID } from './helpers/FakeGateway';
+import { TestPlatform, hap, uuidOf } from './helpers/testPlatform';
 
-// Mock the platform accessory
-jest.mock('../platformAccessory');
+const { CurrentTemperature } = hap.Characteristic;
 
-describe('SalusSQ610HomebridgePlatform', () => {
-  let platform: SalusSQ610HomebridgePlatform;
-  let api: API;
-  let log: Logger;
-  let config: PlatformConfig;
-  let registeredAccessories: PlatformAccessory[];
-  let unregisteredAccessories: PlatformAccessory[];
+let test: TestPlatform;
+beforeEach(() => {
+  test = new TestPlatform();
+});
+afterEach(() => test.teardown());
 
-  const ip_address = '192.168.0.111';
-  const eu_id = '0000000000000000';
-  const responseBytes = fs.readFileSync('./src/__tests__/gw_response');
-
-  beforeEach(() => {
-    registeredAccessories = [];
-    unregisteredAccessories = [];
-
-    // Mock logger
-    log = {
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      debug: jest.fn(),
-    } as unknown as Logger;
-
-    // Mock API
-    api = {
-      hap: {
-        uuid: {
-          generate: (id: string) => `uuid-${id}`,
-        },
-        Service: {},
-        Characteristic: {},
-      },
-      on: jest.fn((event: string, callback: () => void) => {
-        if (event === 'didFinishLaunching') {
-          // Store the callback but don't execute it automatically
-          (api as any).didFinishLaunchingCallback = callback;
-        }
-      }),
-      platformAccessory: class MockPlatformAccessory {
-        UUID: string;
-        displayName: string;
-        context: any;
-        constructor(displayName: string, uuid: string) {
-          this.displayName = displayName;
-          this.UUID = uuid;
-          this.context = {};
-        }
-      },
-      registerPlatformAccessories: jest.fn((pluginName: string, platformName: string, accessories: PlatformAccessory[]) => {
-        registeredAccessories.push(...accessories);
-      }),
-      unregisterPlatformAccessories: jest.fn((pluginName: string, platformName: string, accessories: PlatformAccessory[]) => {
-        unregisteredAccessories.push(...accessories);
-      }),
-      updatePlatformAccessories: jest.fn(),
-    } as unknown as API;
-
-    // Mock config
-    config = {
-      platform: PLATFORM_NAME,
-      ip_address,
-      eu_id,
-    } as PlatformConfig;
-
-    platform = new SalusSQ610HomebridgePlatform(log, config, api);
+describe('polling', () => {
+  it('registers all thermostats of a real gateway response', async () => {
+    const response = new AesCbcProtocol(EU_ID).decrypt(fs.readFileSync('./src/__tests__/gw_response'));
+    await test.setup(JSON.parse(response).id);
+    await test.launch();
+    expect(test.registered.length).toBe(10);
+    expect(test.registered[0].displayName).toBe('Bad');
   });
 
-  afterEach(() => {
-    nock.cleanAll();
+  it('ignores other device types', async () => {
+    await test.setup([thermostat(1), wiringCenter()]);
+    await test.launch();
+    expect(test.registered.map(accessory => accessory.displayName)).toEqual(['Room 1']);
   });
 
-  it('should register new accessories when discovering devices', async () => {
-    nock(`http://${ip_address}:80`)
-      .post('/deviceid/read')
-      .reply(200, Buffer.from(responseBytes));
+  it('reads all thermostats with a single request', async () => {
+    const devices = [thermostat(1), thermostat(2), thermostat(3)];
+    await test.setup(devices);
+    await test.launch();
+    expect(test.gateway.reads.length).toBe(1);
 
-    // Trigger device discovery
-    await (api as any).didFinishLaunchingCallback();
-
-    // Wait a bit for async operations
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    expect(registeredAccessories.length).toBe(10);
-    expect(unregisteredAccessories.length).toBe(0);
+    devices[2].sIT600TH.LocalTemperature_x100 = 2210;
+    await test.poll();
+    expect(test.gateway.reads.length).toBe(2);
+    expect(await test.read(devices[2], CurrentTemperature)).toBeCloseTo(22.1);
   });
 
-  it('should unregister accessories that are no longer present', async () => {
-    // Add cached accessories that will NOT be in the discovered devices
-    const cachedAccessory1 = new (api as any).platformAccessory('Removed Device', 'uuid-removed-device-123') as PlatformAccessory;
-    const cachedAccessory2 = new (api as any).platformAccessory('Another Removed', 'uuid-another-removed-456') as PlatformAccessory;
-    platform.configureAccessory(cachedAccessory1);
-    platform.configureAccessory(cachedAccessory2);
-
-    nock(`http://${ip_address}:80`)
-      .post('/deviceid/read')
-      .reply(200, Buffer.from(responseBytes));
-
-    // Trigger device discovery
-    await (api as any).didFinishLaunchingCallback();
-
-    // Wait a bit for async operations
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    // Should register 10 new accessories
-    expect(registeredAccessories.length).toBe(10);
-
-    // Should unregister the 2 cached accessories that were not discovered
-    expect(unregisteredAccessories.length).toBe(2);
-    expect(unregisteredAccessories).toContainEqual(cachedAccessory1);
-    expect(unregisteredAccessories).toContainEqual(cachedAccessory2);
-
-    // Verify unregisterPlatformAccessories was called with correct parameters
-    expect(api.unregisterPlatformAccessories).toHaveBeenCalledWith(PLUGIN_NAME, PLATFORM_NAME, [cachedAccessory1]);
-    expect(api.unregisterPlatformAccessories).toHaveBeenCalledWith(PLUGIN_NAME, PLATFORM_NAME, [cachedAccessory2]);
+  it('does not start a poll while another one is running', async () => {
+    await test.setup([thermostat(1)]);
+    await test.launch();
+    await Promise.all([test.poll(), test.poll(), test.poll()]);
+    expect(test.gateway.reads.length).toBe(2);
   });
 
-  it('should not unregister accessories that are still present', async () => {
-    // Add a cached accessory with a UUID that won't match any discovered device
-    const cachedAccessory = new (api as any).platformAccessory('ToRemove', 'uuid-not-found') as PlatformAccessory;
-    platform.configureAccessory(cachedAccessory);
+  it('polls again after the refresh time', async () => {
+    await test.setup([thermostat(1)]);
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    await test.launch();
+    expect(setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 3600 * 1000).length).toBe(1);
+    setTimeoutSpy.mockRestore();
+  });
 
-    nock(`http://${ip_address}:80`)
-      .post('/deviceid/read')
-      .reply(200, Buffer.from(responseBytes));
+  it('registers new thermostats without a restart', async () => {
+    await test.setup([thermostat(1)]);
+    await test.launch();
+    test.gateway.devices.push(thermostat(2));
+    await test.poll();
+    expect(test.registered.map(accessory => accessory.displayName)).toEqual(['Room 1', 'Room 2']);
+    await test.poll();
+    expect(test.registered.length).toBe(2);
+  });
 
-    // Trigger device discovery
-    await (api as any).didFinishLaunchingCallback();
-
-    // Wait a bit for async operations
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    // Should register all 10 new accessories
-    expect(registeredAccessories.length).toBe(10);
-
-    // Should unregister only the 1 accessory not in discovery
-    expect(unregisteredAccessories.length).toBe(1);
-    expect(unregisteredAccessories).toContainEqual(cachedAccessory);
+  it('reuses cached accessories', async () => {
+    await test.setup([thermostat(1)]);
+    test.addCachedAccessory('Room 1', uuidOf(thermostat(1)));
+    await test.launch();
+    expect(test.registered.length).toBe(0);
+    expect(test.unregistered.length).toBe(0);
+    expect(await test.read(thermostat(1), CurrentTemperature)).toBe(20.5);
   });
 });

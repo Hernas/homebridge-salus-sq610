@@ -20,7 +20,13 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
 
   // this is used to track restored cached accessories
   public readonly accessories: PlatformAccessory[] = [];
-  private readonly discoveredAccessoryUUIDs: string[] = [];
+  // thermostats by accessory UUID
+  private readonly thermostats = new Map<string, SalusSQ610Accessory>();
+
+  private salusConnect?: SalusConnect;
+  private pollTimer?: ReturnType<typeof setTimeout>;
+  private pollRunning = false;
+  private stopped = false;
 
   constructor(
     public readonly log: Logger,
@@ -36,7 +42,11 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     this.Characteristic = api.hap.Characteristic;
 
     this.api.on('didFinishLaunching', () => {
-      this.discoverDevices();
+      this.start();
+    });
+    this.api.on('shutdown', () => {
+      this.stopped = true;
+      clearTimeout(this.pollTimer);
     });
   }
 
@@ -45,72 +55,77 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     this.accessories.push(accessory);
   }
 
-  async discoverDevices() {
-    if(!this.ip_address) {
+  private start() {
+    if (!this.ip_address) {
       this.log.error('Missing ip address, please configure the plugin correctly.');
       return;
     }
-    const salusConnect = new SalusConnect({
+    this.salusConnect = new SalusConnect({
       ip_address: this.ip_address,
       eu_id: this.eu_id,
       log: this.log,
       thermostatModels: this.thermostatModels,
     });
+    this.poll();
+  }
 
-    let devices:DeviceWithProps[] = [];
-    try {
-      devices = await salusConnect.getDevices();
-    } catch(e) {
-      this.log.error(`Could not load the devices: ${e}`);
-      if(e instanceof Error) {
-        this.log.error(`Could not load the devices: ${e.stack}`);
-      }
-      this.log.info('Trying to fetch devices again in 60s...');
-      setTimeout(() => {
-        this.discoverDevices();
-      }, 60000);
+  /** Reads all thermostats with a single request and schedules the next poll. */
+  async poll() {
+    if (!this.salusConnect || this.pollRunning) {
       return;
     }
+    clearTimeout(this.pollTimer);
+    this.pollRunning = true;
+    try {
+      this.handleDevices(this.salusConnect, await this.salusConnect.getDevices());
+    } catch (e) {
+      this.log.error(`Could not load the devices: ${e instanceof Error ? e.message : e}`);
+      this.log.debug(e instanceof Error ? `${e.stack}` : String(e));
+    } finally {
+      this.pollRunning = false;
+      if (!this.stopped) {
+        this.pollTimer = setTimeout(() => this.poll(), (this.config.refreshTime ?? 15) * 1000);
+      }
+    }
+  }
 
-    // Clear the discovered accessories list before discovery
-    this.discoveredAccessoryUUIDs.length = 0;
-
+  private handleDevices(salusConnect: SalusConnect, devices: DeviceWithProps[]) {
+    const presentUUIDs = new Set<string>();
     for (const device of devices) {
-
       const uuid = this.api.hap.uuid.generate(device.device.uniID);
-      const existingAccessory = this.accessories.find(accessory => accessory.UUID === uuid);
+      presentUUIDs.add(uuid);
 
+      const thermostat = this.thermostats.get(uuid);
+      if (thermostat) {
+        thermostat.update(device);
+        continue;
+      }
+
+      const existingAccessory = this.accessories.find(accessory => accessory.UUID === uuid);
       if (existingAccessory) {
+        this.log.info('Restoring existing accessory from cache:', device.device.deviceName);
         existingAccessory.displayName = device.device.deviceName;
-        this.log.info('Restoring existing accessory from cache:', existingAccessory.displayName);
-        existingAccessory.context.device = device;
+        delete existingAccessory.context.device; // versions before 3.0.0 cached the raw gateway data here
+        this.thermostats.set(uuid, new SalusSQ610Accessory(this, existingAccessory, salusConnect, device));
         this.api.updatePlatformAccessories([existingAccessory]);
-        new SalusSQ610Accessory(this, existingAccessory, salusConnect);
       } else {
         this.log.info('Adding new accessory:', device.device.deviceName);
         const accessory = new this.api.platformAccessory(device.device.deviceName, uuid);
-        accessory.context.device = device;
-        new SalusSQ610Accessory(this, accessory, salusConnect);
+        this.thermostats.set(uuid, new SalusSQ610Accessory(this, accessory, salusConnect, device));
+        this.accessories.push(accessory);
         this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
       }
-
-      // Track this accessory as discovered
-      this.discoveredAccessoryUUIDs.push(uuid);
     }
 
-    // Remove accessories that are no longer present
-    const accessoriesToRemove = this.accessories.filter(accessory =>
-      !this.discoveredAccessoryUUIDs.includes(accessory.UUID),
-    );
-
-    for (const accessory of accessoriesToRemove) {
-      this.log.info('Removing existing accessory from cache:', accessory.displayName);
-      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-      // Remove from our tracking array
-      const index = this.accessories.indexOf(accessory);
-      if (index > -1) {
-        this.accessories.splice(index, 1);
-      }
+    for (const accessory of this.accessories.filter(accessory => !presentUUIDs.has(accessory.UUID))) {
+      this.removeAccessory(accessory);
     }
+  }
+
+  private removeAccessory(accessory: PlatformAccessory) {
+    this.log.info('Removing accessory that is no longer present:', accessory.displayName);
+    this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+    this.accessories.splice(this.accessories.indexOf(accessory), 1);
+    this.thermostats.delete(accessory.UUID);
   }
 }

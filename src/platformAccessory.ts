@@ -8,23 +8,21 @@ import { getKnownProperties, isEnumValue, Props } from './SalusConnect';
 export class SalusSQ610Accessory {
   private service: Service;
 
-  private device: DeviceWithProps;
   private latestKnownProps: ReturnType<typeof getKnownProperties>;
-  private timeoutId: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private readonly platform: SalusSQ610HomebridgePlatform,
     private readonly accessory: PlatformAccessory,
     private readonly salusConnect: SalusConnect,
+    private device: DeviceWithProps,
   ) {
-    this.device = this.accessory.context.device;
     this.latestKnownProps = getKnownProperties(this.device.props);
     this.accessory.getService(this.platform.Service.AccessoryInformation)!
       .setCharacteristic(this.platform.Characteristic.Manufacturer, 'Salus')
       .setCharacteristic(this.platform.Characteristic.Model, this.device.device.modelIdentifier)
       .setCharacteristic(this.platform.Characteristic.SerialNumber, this.accessory.UUID);
 
-    this.service = this.accessory.getService('Thermostat')
+    this.service = this.accessory.getService(this.platform.Service.Thermostat)
       || this.accessory.addService(this.platform.Service.Thermostat, 'Thermostat', 'thermostat');
 
     this.service.setCharacteristic(this.platform.Characteristic.Name, this.device.device.deviceName);
@@ -43,7 +41,12 @@ export class SalusSQ610Accessory {
     this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).setProps({
       perms: [this.platform.api.hap.Perms.PAIRED_READ, this.platform.api.hap.Perms.NOTIFY]});
     this.updateValues(this.device.props);
-    this.refreshTimeout();
+  }
+
+  /** Takes over the state of the latest gateway poll. */
+  update(device: DeviceWithProps) {
+    this.device = device;
+    this.updateValues(device.props);
   }
 
   async onTargetTemperatureSet(value: CharacteristicValue) {
@@ -134,25 +137,5 @@ export class SalusSQ610Accessory {
       })();
       this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).updateValue(state);
     }
-  }
-
-  async refreshValues() {
-    try {
-      this.updateValues(await this.salusConnect.getAllProperties(this.device.device));
-    } catch (e) {
-      this.platform.log.error(`${e}`);
-    } finally {
-      this.refreshTimeout();
-    }
-  }
-
-  private refreshTimeout() {
-    if (this.timeoutId) {
-      clearTimeout(this.timeoutId);
-    }
-    const timeout = (this.platform.config.refreshTime ?? 15) * 1000;
-    this.timeoutId = setTimeout(() => {
-      this.refreshValues();
-    }, timeout);
   }
 }

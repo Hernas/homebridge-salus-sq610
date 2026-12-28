@@ -1,9 +1,8 @@
 {
   "compilerOptions": {
-    "target": "ES2022", // ~node10
+    "target": "ES2022", // node 22
     "module": "commonjs",
     "lib": [
-      "DOM",
       "ES2022"
     ],
     "declaration": true,
