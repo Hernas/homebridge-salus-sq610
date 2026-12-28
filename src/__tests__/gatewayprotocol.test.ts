@@ -46,6 +46,16 @@ describe('AesCcmProtocol', () => {
 });
 
 describe('AesCbcProtocol', () => {
+  // generated with version 2.0.4, which used the pkcs7-padding package. The second message fills a whole block.
+  it.each([
+    ['{"requestAttr":"readall"}', false, '4178515fe691889a736f0b62e5835aad129b965e8c4058c8964ab3cc920d6f69'],
+    ['{"requestAttr":"readall"}', true, 'd7dec285fed98c276c249f4a68a9c8d3dc47df8273c6f8d43361865cffbe1a69'],
+    ['0123456789abcdef', false, 'd565069452c2e09cc9a4d7ea69f48cb7e10f26a0582cef8673db30beee3ccc2e'],
+    ['0123456789abcdef', true, 'a764f528938cb0f44c5d2c3cb8d541ac75c93cf952229fcd5d485edca91f1890'],
+  ])('encrypts %s like before (AES-128: %s)', (message, aes128, expected) => {
+    expect(new AesCbcProtocol(eu_id, aes128).encrypt(message).toString('hex')).toBe(expected);
+  });
+
   it('round trips with AES-256 and AES-128', () => {
     for (const cbc of [new AesCbcProtocol(eu_id), new AesCbcProtocol(eu_id, true)]) {
       expect(cbc.decrypt(cbc.encrypt('{"requestAttr":"readall"}'))).toBe('{"requestAttr":"readall"}');

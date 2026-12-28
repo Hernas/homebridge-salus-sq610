@@ -4,32 +4,6 @@ import { UnsupportedProtocolFrameError, getCandidateProtocols, getFrame33Trailer
 import { GatewayConnectionError, GatewayHttpError } from './errors';
 import { RequestQueue } from './RequestQueue';
 
-export function getKnownProperties(props: Map<string, CharacteristicValue>): Record<Props, CharacteristicValue> {
-  return {
-    [Props.Temperature]: props[Props.Temperature],
-    [Props.Humidity]: props[Props.Humidity],
-    [Props.HeatingSetpoint]: props[Props.HeatingSetpoint],
-    [Props.CoolingSetpoint]: props[Props.CoolingSetpoint],
-    [Props.RunningState]: props[Props.RunningState],
-    [Props.HoldType]: props[Props.HoldType],
-    [Props.SetHeatingSetpoint]: props[Props.SetHeatingSetpoint],
-    [Props.SetCoolingSetpoint]: props[Props.SetCoolingSetpoint],
-    [Props.SetHoldType]: props[Props.SetHoldType],
-    [Props.SystemMode]: props[Props.SystemMode],
-    [Props.OnlineStatus]: props[Props.OnlineStatus],
-    [Props.BatteryLevel]: props[Props.BatteryLevel],
-    [Props.BatteryError]: props[Props.BatteryError],
-    [Props.MinHeatSetpoint]: props[Props.MinHeatSetpoint],
-    [Props.MaxHeatSetpoint]: props[Props.MaxHeatSetpoint],
-    [Props.MinCoolSetpoint]: props[Props.MinCoolSetpoint],
-    [Props.MaxCoolSetpoint]: props[Props.MaxCoolSetpoint],
-    [Props.FirmwareVersion]: props[Props.FirmwareVersion],
-    [Props.SetAutoHeatingSetpoint]: props[Props.SetAutoHeatingSetpoint],
-    [Props.SetAutoCoolingSetpoint]: props[Props.SetAutoCoolingSetpoint],
-    [Props.SetSystemMode]: props[Props.SetSystemMode],
-  };
-}
-
 export enum Props {
   Temperature = 'LocalTemperature_x100',
   Humidity = 'SunnySetpoint_x100',
@@ -54,6 +28,20 @@ export enum Props {
   SetSystemMode = 'SetSystemMode',
 }
 
+/** All values of a device by name. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type DeviceProps = Record<string, any>;
+
+function flatten(value: object | null, result: DeviceProps = {}): DeviceProps {
+  for (const [key, child] of Object.entries(value ?? {})) {
+    if (typeof child === 'object') {
+      flatten(child, result);
+    } else {
+      result[key] = child;
+    }
+  }
+  return result;
+}
 
 export class Device {
   public readonly deviceType;
@@ -74,10 +62,10 @@ export class Device {
 }
 
 export class DeviceWithProps {
-  public readonly props: Map<string, CharacteristicValue>;
+  public readonly props: DeviceProps;
   public readonly device: Device;
 
-  constructor(device: Device, props: Map<string, CharacteristicValue>) {
+  constructor(device: Device, props: DeviceProps) {
     this.device = device;
     this.props = props;
   }
@@ -234,27 +222,6 @@ export class SalusConnect {
     });
   }
 
-  async connect() {
-
-    try {
-      const allDevices = await this.makeEncryptedRequest('read',
-        {
-          'requestAttr': 'readall',
-        });
-      const gateway = allDevices.id.find(x => x.sGateway && x.sGateway.NetworkLANMAC && x.sGateway.NetworkLANMAC.length > 0) || null;
-
-      if(!gateway) {
-        throw new Error(
-          'Error occurred while communicating with iT600 gateway: response did not contain gateway information',
-        );
-      }
-      return gateway['sGateway']['NetworkLANMAC'];
-    } catch (e) {
-      this.log?.error(String(e));
-      throw new Error(String(e));
-    }
-  }
-
   async getDevices(): Promise<DeviceWithProps[]> {
     const response = await this.makeEncryptedRequest('read',
       {
@@ -264,45 +231,31 @@ export class SalusConnect {
     this.log?.debug(`retrieved ${allDevices.length} devices`);
 
     const result: DeviceWithProps[] = [];
-    allDevices.forEach((element) => {
-
-      // ugly, as it overrides some of the properties like deviceTyoe, but makes it easy for the relevant props
-      const propslist = Object.assign({}, ...function _flatten(o) {
-        return [].concat(...Object.keys(o).map(k => typeof o[k] === 'object' ? _flatten(o[k]) : ({[k]: o[k]})));
-      }(element));
-      let niceName:string = propslist.DeviceName || propslist.UniID;
-      try {
-        const deviceNameObj = JSON.parse(niceName);
-        if(deviceNameObj.deviceName) {
-          niceName = deviceNameObj.deviceName;
-        }
-      } catch(err) {
-        this.log?.debug(String(err));
+    for (const element of allDevices) {
+      // ugly, as it overrides some of the properties like deviceType, but makes it easy for the relevant props
+      const props = flatten(element);
+      if (!props.ModelIdentifier || !props.UniID) {
+        this.log?.debug(`Skipping a device without model or id: ${JSON.stringify(element?.data)}`);
+        continue;
       }
-      niceName = niceName.trim();
-      niceName = niceName.replaceAll('/', ' ');
-
-      const device = new Device(propslist.DeviceType, propslist.Endpoint,
-        propslist.UniID, propslist.ModelIdentifier, niceName, element);
+      const device = new Device(props.DeviceType, props.Endpoint, props.UniID, props.ModelIdentifier, this.getNiceName(props), element);
       if (this.isCorrectDevice(device)) {
-        result.push(
-          new DeviceWithProps(device,
-            this.getAllPropertiesLocal(propslist),
-          ),
-        );
+        result.push(new DeviceWithProps(device, props));
       }
-    });
+    }
     this.log?.debug(`(getDevices): Found ${result.length} supported devices`);
     return result;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  getAllPropertiesLocal(flatPropsList:any) {
-    const props:Map<string, CharacteristicValue> = new Map();
-    Object.keys(flatPropsList).forEach((key) => {
-      props[key] = flatPropsList[key];
-    });
-    return props;
+  // the name is either plain text or JSON like {"deviceName": "Living room"}
+  private getNiceName(props: DeviceProps): string {
+    let name = String(props.DeviceName || props.UniID);
+    try {
+      name = JSON.parse(name)?.deviceName || name;
+    } catch {
+      // plain text
+    }
+    return String(name).trim().replaceAll('/', ' ');
   }
 
   async setProperty(device: Device, prop: Props, value: CharacteristicValue): Promise<void> {

@@ -1,4 +1,4 @@
-// Types are checked by `npm run build`, Jest only transpiles.
+// Types are checked by `npm run typecheck`, Jest only transpiles.
 const transform = ['ts-jest', {
   diagnostics: false,
   isolatedModules: true,

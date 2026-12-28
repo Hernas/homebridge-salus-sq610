@@ -14,7 +14,10 @@ Salus plugin for [HomeBridge](https://github.com/nfarina/homebridge) using a the
 
 ## Things to know
 * Plugin implements all modes of heating, but let's the thermostate decide if it is in cooling or heating mode. (for example by shorting S1 & S2 pins on the board)
-* Gateways on newer firmware (late 2025 onwards) use a different encryption, which the plugin detects automatically. It requires the real `eu_id` printed on the bottom side of the gateway, `0000000000000000` only works with older firmware.
+* Gateways on newer firmware (late 2025 onwards) use a different encryption, which the plugin detects automatically. Use the real `eu_id` printed on the bottom side of the gateway if possible, the new encryption requires it. `0000000000000000` works as long as the gateway accepts the original encryption, for example a UGE600 with software `021800260717`.
+* Thermostats that are offline are shown as "No Response". A thermostat is only removed if it is missing in 10 updates in a row.
+* A temperature set in Apple Home is valid until the next switching point of the schedule. It can't be changed while the thermostat is in standby.
+* Requires Node.js 22.20, 24 or 26 and Homebridge 2.4 or newer.
 
 ## Getting started
 
@@ -23,7 +26,8 @@ Salus plugin for [HomeBridge](https://github.com/nfarina/homebridge) using a the
 {
   "platform": "SalusSQ610HomebridgePlugin",
   "ip_address": "<UGW ip address like 192.168.0.100>",
-  "eu_id": "<Either 0000000000000000 or provide real euid from the bottom side of UGW>"
+  "eu_id": "<Either 0000000000000000 or provide real euid from the bottom side of UGW>",
+  "refreshTime": 30
 }
 ```
 

@@ -73,3 +73,31 @@ describe('polling', () => {
     expect(await test.read(thermostat(1), CurrentTemperature)).toBe(20.5);
   });
 });
+
+describe('configuration', () => {
+  it.each([
+    [undefined, 30],
+    [60, 60],
+    [5, 15],
+    ['abc', 30],
+  ])('refresh time %s is used as %is', async (refreshTime, expected) => {
+    await test.setup([thermostat(1)], { refreshTime });
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    await test.launch();
+    expect(setTimeoutSpy.mock.calls.map(([, delay]) => delay)).toContain(expected * 1000);
+    setTimeoutSpy.mockRestore();
+  });
+
+  it('trims the eu_id', async () => {
+    await test.setup([thermostat(1)], { eu_id: ` ${EU_ID}\n` });
+    await test.launch();
+    expect(test.registered.length).toBe(1);
+  });
+
+  it.each([undefined, '', '  '])('reports a missing eu_id (%j)', async (eu_id) => {
+    await test.setup([thermostat(1)], { eu_id });
+    await test.launch();
+    expect(test.log.error.mock.calls).toEqual([[expect.stringContaining('Missing eu_id')]]);
+    expect(test.gateway.requests.length).toBe(0);
+  });
+});

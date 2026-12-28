@@ -5,6 +5,9 @@ import { SalusSQ610Accessory, SETTLE_TIME } from './platformAccessory';
 import type { DeviceWithProps } from './SalusConnect';
 import { SalusConnect } from './SalusConnect';
 
+const DEFAULT_REFRESH_TIME = 30; // seconds
+const MIN_REFRESH_TIME = 15; // seconds
+
 // failed polls in a row until "No Response" is shown
 const UNREACHABLE_AFTER = 3;
 // polls in a row a thermostat has to be missing until it is removed, that also deletes its room and automations in Apple Home
@@ -24,6 +27,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
 
   private readonly ip_address: string;
   private readonly eu_id: string;
+  private readonly refreshTime: number;
   private readonly thermostatModels: string[];
 
   // this is used to track restored cached accessories
@@ -46,8 +50,9 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     public readonly api: API,
   ) {
     this.log.debug('Finished initializing platform:', PLATFORM_NAME);
-    this.ip_address = this.config.ip_address;
-    this.eu_id = this.config.eu_id;
+    this.ip_address = String(this.config.ip_address ?? '').trim();
+    this.eu_id = String(this.config.eu_id ?? '').trim();
+    this.refreshTime = this.getRefreshTime();
     this.thermostatModels = ['SQ610', 'IT600THERM'];
 
     this.Service = api.hap.Service;
@@ -67,10 +72,30 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     this.accessories.push(accessory);
   }
 
+  private getRefreshTime(): number {
+    const configured = Number(this.config.refreshTime ?? DEFAULT_REFRESH_TIME);
+    if (Number.isNaN(configured)) {
+      this.log.warn(`Invalid refresh time, using ${DEFAULT_REFRESH_TIME}s.`);
+      return DEFAULT_REFRESH_TIME;
+    }
+    if (configured < MIN_REFRESH_TIME) {
+      this.log.warn(`The refresh time has to be at least ${MIN_REFRESH_TIME}s.`);
+      return MIN_REFRESH_TIME;
+    }
+    return configured;
+  }
+
   private start() {
     if (!this.ip_address) {
       this.log.error('Missing ip address, please configure the plugin correctly.');
       return;
+    }
+    if (!this.eu_id) {
+      this.log.error('Missing eu_id, please enter the EUID from the bottom side of the gateway in the plugin settings.');
+      return;
+    }
+    if (!/^[0-9a-f]{16}$/i.test(this.eu_id)) {
+      this.log.warn('The eu_id usually has 16 characters (0-9 and A-F), please check it if the connection fails.');
     }
     this.salusConnect = new SalusConnect({
       ip_address: this.ip_address,
@@ -124,7 +149,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     if (this.stopped) {
       return;
     }
-    const refreshTime = (this.config.refreshTime ?? 15) * 1000;
+    const refreshTime = this.refreshTime * 1000;
     const delay = this.refreshAt ? Math.min(refreshTime, Math.max(0, this.refreshAt - Date.now())) : refreshTime;
     this.pollTimer = setTimeout(() => this.poll(), delay);
   }

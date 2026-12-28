@@ -2,8 +2,8 @@ import type { Service, PlatformAccessory, CharacteristicValue } from 'homebridge
 import { HoldType, RunningState, SystemMode } from './consts';
 
 import type { SalusSQ610HomebridgePlatform } from './platform';
-import type { DeviceWithProps, SalusConnect } from './SalusConnect';
-import { getKnownProperties, isEnumValue, Props } from './SalusConnect';
+import type { DeviceProps, DeviceWithProps, SalusConnect } from './SalusConnect';
+import { isEnumValue, Props } from './SalusConnect';
 
 /** Time in ms the gateway needs until a written setpoint shows up in the values it returns. */
 export const SETTLE_TIME = 10_000;
@@ -16,7 +16,6 @@ export class SalusSQ610Accessory {
   private batteryService?: Service;
 
   private device?: DeviceWithProps;
-  private latestKnownProps?: ReturnType<typeof getKnownProperties>;
   private reachable = true;
   // the online status returns about 15s before the current values do
   private awaitingFreshValues = false;
@@ -164,10 +163,10 @@ export class SalusSQ610Accessory {
 
   /** The setpoints to write in the current mode, none in standby: that would overwrite the frost protection temperature. */
   private getWritableSetpoints(): Props[] {
-    if (this.latestKnownProps?.HoldType === HoldType.StandBy) {
+    if (this.device?.props.HoldType === HoldType.StandBy) {
       return [];
     }
-    switch (this.latestKnownProps?.SystemMode) {
+    switch (this.device?.props.SystemMode) {
       case SystemMode.Cool:
         return [Props.SetCoolingSetpoint];
       case SystemMode.Heat:
@@ -181,17 +180,8 @@ export class SalusSQ610Accessory {
     }
   }
 
-  private updateValues(allProps: DeviceWithProps['props'], setpointSettled: boolean) {
-
-    const props = getKnownProperties(allProps);
-    this.latestKnownProps = props;
-    const simplerProps = {};
-    Object.keys(props).forEach(key => {
-      simplerProps[key] = props[key];
-    });
-    this.platform.log.debug(
-      `Updating values [${this.accessory.displayName}]\n${JSON.stringify(simplerProps, undefined, 4)}`,
-    );
+  private updateValues(props: DeviceProps, setpointSettled: boolean) {
+    this.platform.log.debug(`Updating values [${this.accessory.displayName}]\n${JSON.stringify(props, Object.values(Props), 4)}`);
     const holdType = props.HoldType as HoldType | undefined;
     // Current
     if (typeof props.LocalTemperature_x100 === 'number') {

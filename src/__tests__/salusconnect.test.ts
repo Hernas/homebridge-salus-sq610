@@ -23,6 +23,27 @@ describe('SalusConnect', () => {
     expect(devices[0].props[Props.Humidity]).toBe(53);
   });
 
+  it('skips devices without a model and tolerates null values', async () => {
+    const withoutModel = thermostat(3);
+    delete withoutModel.sBasicS.ModelIdentifier;
+    gateway.devices = [withoutModel, { data: null }, thermostat(4, { Schedule: null }), { ...thermostat(5), sOTA: null }];
+    const devices = await salus.getDevices();
+    expect(devices.map(({ device }) => device.deviceName)).toEqual(['Room 4', 'Room 5']);
+  });
+
+  it.each([
+    ['{"deviceName": " Bath/WC "}', 'Bath WC'],
+    ['Kitchen', 'Kitchen'],
+    ['{"ShortID_d": 1}', '{"ShortID_d": 1}'],
+    ['12', '12'],
+    ['', '001e5e0900000001'],
+  ])('reads the name from %s', async (name, expected) => {
+    const device = thermostat(1);
+    device.sZDO.DeviceName = name;
+    gateway.devices = [device];
+    expect((await salus.getDevices())[0].device.deviceName).toBe(expected);
+  });
+
   it('writes a property', async () => {
     const [device] = await salus.getDevices();
     await salus.setProperty(device.device, Props.SetHeatingSetpoint, 2100);

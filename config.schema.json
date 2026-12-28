@@ -20,10 +20,10 @@
         "default": "0000000000000000"
       },
       "refreshTime": {
-        "title": "Refresh time",
+        "title": "Refresh time (seconds)",
         "type": "integer",
         "minimum": 15,
-        "default": 60
+        "default": 30
       }
     }
   }
