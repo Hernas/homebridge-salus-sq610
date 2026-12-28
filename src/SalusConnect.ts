@@ -16,6 +16,7 @@ export function getKnownProperties(props: Map<string, CharacteristicValue>): Rec
     [Props.SetCoolingSetpoint]: props[Props.SetCoolingSetpoint],
     [Props.SetHoldType]: props[Props.SetHoldType],
     [Props.SystemMode]: props[Props.SystemMode],
+    [Props.OnlineStatus]: props[Props.OnlineStatus],
     [Props.SetAutoHeatingSetpoint]: props[Props.SetAutoHeatingSetpoint],
     [Props.SetAutoCoolingSetpoint]: props[Props.SetAutoCoolingSetpoint],
     [Props.SetSystemMode]: props[Props.SetSystemMode],
@@ -35,6 +36,7 @@ export enum Props {
   SetAutoCoolingSetpoint = 'SetAutoCoolingSetpoint_x100',
   SetHoldType = 'SetHoldType',
   SystemMode = 'SystemMode',
+  OnlineStatus = 'OnlineStatus_i',
   SetSystemMode = 'SetSystemMode',
 }
 

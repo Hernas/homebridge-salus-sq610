@@ -5,6 +5,11 @@ import { SalusSQ610Accessory } from './platformAccessory';
 import type { DeviceWithProps } from './SalusConnect';
 import { SalusConnect } from './SalusConnect';
 
+// failed polls in a row until "No Response" is shown
+const UNREACHABLE_AFTER = 3;
+// polls in a row a thermostat has to be missing until it is removed, that also deletes its room and automations in Apple Home
+const REMOVE_AFTER = 10;
+
 /**
  * HomebridgePlatform
  * This class is the main constructor for your plugin, this is where you should
@@ -26,6 +31,9 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   private salusConnect?: SalusConnect;
   private pollTimer?: ReturnType<typeof setTimeout>;
   private pollRunning = false;
+  private failedPolls = 0;
+  // number of successful polls in a row without the accessory, by accessory UUID
+  private readonly missingPolls = new Map<string, number>();
   private stopped = false;
 
   constructor(
@@ -66,6 +74,10 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
       log: this.log,
       thermostatModels: this.thermostatModels,
     });
+    for (const accessory of this.accessories) {
+      delete accessory.context.device; // versions before 3.0.0 cached the raw gateway data here
+      this.thermostats.set(accessory.UUID, new SalusSQ610Accessory(this, accessory, this.salusConnect));
+    }
     this.poll();
   }
 
@@ -77,10 +89,14 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     clearTimeout(this.pollTimer);
     this.pollRunning = true;
     try {
-      this.handleDevices(this.salusConnect, await this.salusConnect.getDevices());
+      const devices = await this.salusConnect.getDevices();
+      if (devices.length === 0) {
+        throw new Error('the gateway did not return any thermostats');
+      }
+      this.failedPolls = 0;
+      this.handleDevices(this.salusConnect, devices);
     } catch (e) {
-      this.log.error(`Could not load the devices: ${e instanceof Error ? e.message : e}`);
-      this.log.debug(e instanceof Error ? `${e.stack}` : String(e));
+      this.handleFailedPoll(e);
     } finally {
       this.pollRunning = false;
       if (!this.stopped) {
@@ -89,36 +105,62 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     }
   }
 
-  private handleDevices(salusConnect: SalusConnect, devices: DeviceWithProps[]) {
-    const presentUUIDs = new Set<string>();
-    for (const device of devices) {
-      const uuid = this.api.hap.uuid.generate(device.device.uniID);
-      presentUUIDs.add(uuid);
+  private handleFailedPoll(e: unknown) {
+    this.failedPolls++;
+    // log an ongoing outage only once
+    const level = this.failedPolls === 1 ? 'error' : 'debug';
+    this.log[level](`Could not load the devices: ${e instanceof Error ? e.message : e}`);
+    this.log.debug(e instanceof Error ? `${e.stack}` : String(e));
+    if (this.failedPolls >= UNREACHABLE_AFTER) {
+      this.thermostats.forEach(thermostat => thermostat.setUnreachable('no data from the gateway'));
+    }
+  }
 
-      const thermostat = this.thermostats.get(uuid);
-      if (thermostat) {
-        thermostat.update(device);
+  private handleDevices(salusConnect: SalusConnect, devices: DeviceWithProps[]) {
+    for (const device of devices) {
+      const uuid = this.uuidOf(device);
+      const { deviceName } = device.device;
+      this.missingPolls.delete(uuid);
+      const accessory = this.accessories.find(accessory => accessory.UUID === uuid);
+      if (!accessory) {
+        this.addAccessory(salusConnect, uuid, device);
         continue;
       }
-
-      const existingAccessory = this.accessories.find(accessory => accessory.UUID === uuid);
-      if (existingAccessory) {
-        this.log.info('Restoring existing accessory from cache:', device.device.deviceName);
-        existingAccessory.displayName = device.device.deviceName;
-        delete existingAccessory.context.device; // versions before 3.0.0 cached the raw gateway data here
-        this.thermostats.set(uuid, new SalusSQ610Accessory(this, existingAccessory, salusConnect, device));
-        this.api.updatePlatformAccessories([existingAccessory]);
-      } else {
-        this.log.info('Adding new accessory:', device.device.deviceName);
-        const accessory = new this.api.platformAccessory(device.device.deviceName, uuid);
-        this.thermostats.set(uuid, new SalusSQ610Accessory(this, accessory, salusConnect, device));
-        this.accessories.push(accessory);
-        this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      if (accessory.displayName !== deviceName) {
+        accessory.updateDisplayName(deviceName);
+        this.api.updatePlatformAccessories([accessory]);
       }
+      this.thermostats.get(uuid)?.update(device);
     }
 
+    const presentUUIDs = new Set(devices.map(device => this.uuidOf(device)));
     for (const accessory of this.accessories.filter(accessory => !presentUUIDs.has(accessory.UUID))) {
+      this.handleMissingAccessory(accessory);
+    }
+  }
+
+  private uuidOf(device: DeviceWithProps) {
+    return this.api.hap.uuid.generate(device.device.uniID);
+  }
+
+  private addAccessory(salusConnect: SalusConnect, uuid: string, device: DeviceWithProps) {
+    this.log.info('Adding new accessory:', device.device.deviceName);
+    const accessory = new this.api.platformAccessory(device.device.deviceName, uuid);
+    const thermostat = new SalusSQ610Accessory(this, accessory, salusConnect);
+    thermostat.update(device);
+    this.thermostats.set(uuid, thermostat);
+    this.accessories.push(accessory);
+    this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+  }
+
+  /** The gateway sometimes sends incomplete lists, so an accessory is only removed if it is missing for a while. */
+  private handleMissingAccessory(accessory: PlatformAccessory) {
+    const missing = (this.missingPolls.get(accessory.UUID) ?? 0) + 1;
+    this.missingPolls.set(accessory.UUID, missing);
+    if (missing >= REMOVE_AFTER) {
       this.removeAccessory(accessory);
+    } else if (missing >= UNREACHABLE_AFTER) {
+      this.thermostats.get(accessory.UUID)?.setUnreachable('it is missing in the data of the gateway');
     }
   }
 
@@ -127,5 +169,6 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
     this.accessories.splice(this.accessories.indexOf(accessory), 1);
     this.thermostats.delete(accessory.UUID);
+    this.missingPolls.delete(accessory.UUID);
   }
 }

@@ -29,7 +29,15 @@ export class FakeGateway {
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
-      const request = { command: req.url!.split('/').pop()!, body: JSON.parse(this.protocol.decrypt(Buffer.concat(chunks))) };
+      let request: GatewayRequest;
+      try {
+        request = { command: req.url!.split('/').pop()!, body: JSON.parse(this.protocol.decrypt(Buffer.concat(chunks))) };
+      } catch {
+        // encrypted with another protocol
+        res.statusCode = 500;
+        res.end();
+        return;
+      }
       this.requests.push(request);
       if (this.failNext > 0) {
         this.failNext--;
