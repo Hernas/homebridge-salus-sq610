@@ -131,11 +131,11 @@ export class Thermostat {
     this.views.forEach(view => view.setUnreachable());
   }
 
-  /** Changes the setpoint of the current mode. */
-  async setTemperature(value: number) {
+  /** Changes the setpoint of the current mode. Fails if it is meant for another one. */
+  async setTemperature(value: number, mode?: 'heat' | 'cool') {
     // a scene can switch the thermostat on and set the temperature at once, the mode has to be first
     await new Promise(resolve => setImmediate(resolve));
-    return this.changes.add(() => this.writeTemperature(value));
+    return this.changes.add(() => this.writeTemperature(value, mode));
   }
 
   /**
@@ -175,11 +175,15 @@ export class Thermostat {
     this.wrote({ [Props.HoldType]: holdType, ...this.bothSetpoints(newSetpoint) }, FIRST_REFRESH);
   }
 
-  private async writeTemperature(value: number) {
+  private async writeTemperature(value: number, mode?: 'heat' | 'cool') {
     const { device, props } = this.getReachableDevice();
     const setpoints = this.getWritableSetpoints(props);
     if (setpoints.length === 0) {
       throw this.reject('not-allowed', 'is in standby or off, the temperature was not changed');
+    }
+    const currentMode = this.getMode(props);
+    if (mode && currentMode !== 'auto' && mode !== currentMode) {
+      throw this.reject('not-allowed', `is in mode '${currentMode}', the setpoint for '${mode}' was not changed`);
     }
     const setpoint = Math.round(value / 50) * 50;
     try {

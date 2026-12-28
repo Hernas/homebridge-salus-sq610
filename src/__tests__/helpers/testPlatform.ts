@@ -6,6 +6,7 @@ import { PlatformAccessory as RealPlatformAccessory } from '../../../node_module
 import { SalusSQ610HomebridgePlatform } from '../../platform';
 import { PLATFORM_NAME } from '../../settings';
 import { EU_ID, FakeGateway } from './FakeGateway';
+import type { FakeMatter } from './FakeMatter';
 
 export { hap };
 
@@ -14,6 +15,12 @@ export const uuidOf = (device: any) => hap.uuid.generate(device.data.UniID);
 /** Runs the platform against a fake gateway with the real HAP services. Polls are triggered by the tests. */
 export class TestPlatform {
   public readonly gateway = new FakeGateway();
+
+  /** Matter is disabled for the bridge if there is no `matter`. */
+  constructor(matter?: FakeMatter) {
+    this.api.matter = matter;
+  }
+
   public readonly registered: PlatformAccessory[] = [];
   public readonly unregistered: PlatformAccessory[] = [];
   public readonly log = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
@@ -23,6 +30,7 @@ export class TestPlatform {
 
   private readonly api = {
     hap,
+    matter: undefined as FakeMatter | undefined,
     platformAccessory: RealPlatformAccessory,
     on: (event: string, listener: () => void) => {
       this.listeners[event] = listener;
@@ -60,12 +68,15 @@ export class TestPlatform {
 
   async poll() {
     await this.platform.poll();
+    await this.idle();
   }
 
+  /** Waits for the running poll and the Matter calls it caused. */
   async idle() {
     while ((this.platform as any).pollRunning) {
       await new Promise(resolve => setTimeout(resolve, 5));
     }
+    await Promise.all([...(this.platform as any).matterAccessories.values()].map(accessory => accessory.idle()));
   }
 
   async teardown() {

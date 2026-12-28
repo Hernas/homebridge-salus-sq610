@@ -1,6 +1,7 @@
-import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig } from 'homebridge';
+import type { API, DynamicPlatformPlugin, Logger, MatterAccessory, PlatformAccessory, PlatformConfig } from 'homebridge';
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
+import { SalusMatterAccessory } from './matterAccessory';
 import { SalusSQ610Accessory } from './platformAccessory';
 import { Thermostat } from './Thermostat';
 import type { DeviceWithProps } from './SalusConnect';
@@ -29,6 +30,10 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   public readonly accessories: PlatformAccessory[] = [];
   // thermostats by accessory UUID
   private readonly thermostats = new Map<string, Thermostat>();
+
+  // Matter accessories of the last run, by accessory UUID. They are kept until the thermostat is gone for good.
+  private readonly cachedMatterUUIDs = new Set<string>();
+  private readonly matterAccessories = new Map<string, SalusMatterAccessory>();
 
   private salusConnect?: SalusConnect;
   private pollTimer?: ReturnType<typeof setTimeout>;
@@ -63,6 +68,12 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   configureAccessory(accessory: PlatformAccessory) {
     this.log.info('Loading accessory from cache:', accessory.displayName);
     this.accessories.push(accessory);
+  }
+
+  /** Only called if Matter is enabled for the bridge. */
+  configureMatterAccessory(accessory: MatterAccessory) {
+    this.log.info('Loading Matter accessory from cache:', accessory.displayName);
+    this.cachedMatterUUIDs.add(accessory.UUID);
   }
 
   private getRefreshTime(): number {
@@ -205,6 +216,12 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
       },
     });
     thermostat.views.push(new SalusSQ610Accessory(this.api, accessory, thermostat));
+    if (this.api.matter) {
+      const matterAccessory = new SalusMatterAccessory(
+        this.api.matter, this.log, accessory.UUID, thermostat, this.cachedMatterUUIDs.has(accessory.UUID));
+      thermostat.views.push(matterAccessory);
+      this.matterAccessories.set(accessory.UUID, matterAccessory);
+    }
     this.thermostats.set(accessory.UUID, thermostat);
     return thermostat;
   }
@@ -225,6 +242,8 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
     this.accessories.splice(this.accessories.indexOf(accessory), 1);
     this.thermostats.delete(accessory.UUID);
+    this.matterAccessories.get(accessory.UUID)?.remove();
+    this.matterAccessories.delete(accessory.UUID);
     this.missingPolls.delete(accessory.UUID);
   }
 }
