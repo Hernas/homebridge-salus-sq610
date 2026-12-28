@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { API, Logger, PlatformAccessory, PlatformConfig } from 'homebridge';
+import type { API, Logger, PlatformAccessory, PlatformConfig } from 'homebridge';
 import { SalusSQ610HomebridgePlatform } from '../platform';
 import { PLATFORM_NAME, PLUGIN_NAME } from '../settings';
 import nock from 'nock';
@@ -114,12 +114,12 @@ describe('SalusSQ610HomebridgePlatform', () => {
 
     // Should register 10 new accessories
     expect(registeredAccessories.length).toBe(10);
-    
+
     // Should unregister the 2 cached accessories that were not discovered
     expect(unregisteredAccessories.length).toBe(2);
     expect(unregisteredAccessories).toContainEqual(cachedAccessory1);
     expect(unregisteredAccessories).toContainEqual(cachedAccessory2);
-    
+
     // Verify unregisterPlatformAccessories was called with correct parameters
     expect(api.unregisterPlatformAccessories).toHaveBeenCalledWith(PLUGIN_NAME, PLATFORM_NAME, [cachedAccessory1]);
     expect(api.unregisterPlatformAccessories).toHaveBeenCalledWith(PLUGIN_NAME, PLATFORM_NAME, [cachedAccessory2]);
@@ -140,9 +140,9 @@ describe('SalusSQ610HomebridgePlatform', () => {
     // Wait a bit for async operations
     await new Promise(resolve => setTimeout(resolve, 100));
 
-    // Should register all 10 new accessories  
+    // Should register all 10 new accessories
     expect(registeredAccessories.length).toBe(10);
-    
+
     // Should unregister only the 1 accessory not in discovery
     expect(unregisteredAccessories.length).toBe(1);
     expect(unregisteredAccessories).toContainEqual(cachedAccessory);

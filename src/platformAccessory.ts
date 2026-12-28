@@ -1,8 +1,9 @@
-import { Service, PlatformAccessory, CharacteristicValue, Perms } from 'homebridge';
+import type { Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
 import { HoldType, RunningState, SystemMode } from './consts';
 
-import { SalusSQ610HomebridgePlatform } from './platform';
-import { DeviceWithProps, getKnownProperties, isEnumValue, Props, SalusConnect } from './SalusConnect';
+import type { SalusSQ610HomebridgePlatform } from './platform';
+import type { DeviceWithProps, SalusConnect } from './SalusConnect';
+import { getKnownProperties, isEnumValue, Props } from './SalusConnect';
 
 export class SalusSQ610Accessory {
   private service: Service;
@@ -40,7 +41,7 @@ export class SalusSQ610Accessory {
       minStep: 0.5,
     }).onSet(this.onTargetTemperatureSet.bind(this));
     this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).setProps({
-      perms: [Perms.PAIRED_READ, Perms.NOTIFY]});
+      perms: [this.platform.api.hap.Perms.PAIRED_READ, this.platform.api.hap.Perms.NOTIFY]});
     this.updateValues(this.device.props);
     this.refreshTimeout();
   }

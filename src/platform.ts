@@ -1,8 +1,9 @@
-import { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
+import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { SalusSQ610Accessory } from './platformAccessory';
-import { DeviceWithProps, SalusConnect } from './SalusConnect';
+import type { DeviceWithProps } from './SalusConnect';
+import { SalusConnect } from './SalusConnect';
 
 /**
  * HomebridgePlatform
@@ -10,7 +11,7 @@ import { DeviceWithProps, SalusConnect } from './SalusConnect';
  * parse the user config and discover/register accessories with Homebridge.
  */
 export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
-  public readonly Service: typeof Service
+  public readonly Service: typeof Service;
   public readonly Characteristic: typeof Characteristic;
 
   private readonly ip_address: string;

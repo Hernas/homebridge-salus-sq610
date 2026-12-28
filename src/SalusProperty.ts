@@ -1,4 +1,4 @@
-import { CharacteristicValue } from 'homebridge';
+import type { CharacteristicValue } from 'homebridge';
 
 export interface SalusProperty {
     type: string;

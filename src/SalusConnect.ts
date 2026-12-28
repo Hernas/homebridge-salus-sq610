@@ -1,7 +1,8 @@
 import axios from 'axios';
-import { CharacteristicValue, Logger } from 'homebridge';
+import type { CharacteristicValue, Logger } from 'homebridge';
 import {Mutex} from 'async-mutex';
-import { GatewayProtocol, UnsupportedProtocolFrameError, getCandidateProtocols, getFrame33Trailer } from './GatewayProtocol';
+import type { GatewayProtocol } from './GatewayProtocol';
+import { UnsupportedProtocolFrameError, getCandidateProtocols, getFrame33Trailer } from './GatewayProtocol';
 
 
 export function getKnownProperties(props: Map<string, CharacteristicValue>): Record<Props, CharacteristicValue> {

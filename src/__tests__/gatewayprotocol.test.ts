@@ -1,7 +1,7 @@
 import { AesCbcProtocol, AesCcmProtocol, getFrame33Trailer } from '../GatewayProtocol';
 import { SalusConnect } from '../SalusConnect';
 import http from 'http';
-import { AddressInfo } from 'net';
+import type { AddressInfo } from 'net';
 
 const eu_id:string = '001e5e0902abcdef';
 const thermostatModels = ['SQ610', 'IT600THERM'];
