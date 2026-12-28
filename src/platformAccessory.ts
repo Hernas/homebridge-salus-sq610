@@ -1,256 +1,127 @@
-import type { Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
-import { HoldType, RunningState, SystemMode } from './consts';
+import type { API, Characteristic, PlatformAccessory, Service } from 'homebridge';
+import { ThermostatError } from './errors';
+import type { SetpointLimits, Thermostat, ThermostatState, ThermostatView } from './Thermostat';
 
-import type { SalusSQ610HomebridgePlatform } from './platform';
-import type { DeviceProps, DeviceWithProps, SalusConnect } from './SalusConnect';
-import { isEnumValue, Props } from './SalusConnect';
-
-/** Time in ms the gateway needs until a written setpoint shows up in the values it returns. */
-export const SETTLE_TIME = 10_000;
-
-// has to be allowed in all modes, it is the frost protection temperature in standby
-const LOWEST_SETPOINT = 5;
-
-export class SalusSQ610Accessory {
-  private service: Service;
+/** Shows a thermostat in HomeKit. */
+export class SalusSQ610Accessory implements ThermostatView {
+  private readonly Service: typeof Service;
+  private readonly Characteristic: typeof Characteristic;
+  private readonly service: Service;
   private batteryService?: Service;
 
-  private device?: DeviceWithProps;
-  private reachable = true;
-  // the online status returns about 15s before the current values do
-  private awaitingFreshValues = false;
-  // the setpoint in values that were read before this time is outdated
-  private settledAt = 0;
-  private activeErrors = '';
-
   constructor(
-    private readonly platform: SalusSQ610HomebridgePlatform,
+    private readonly api: API,
     private readonly accessory: PlatformAccessory,
-    private readonly salusConnect: SalusConnect,
+    private readonly thermostat: Thermostat,
   ) {
-    this.accessory.getService(this.platform.Service.AccessoryInformation)!
-      .setCharacteristic(this.platform.Characteristic.Manufacturer, 'Salus');
+    this.Service = api.hap.Service;
+    this.Characteristic = api.hap.Characteristic;
+    const { CurrentTemperature, Manufacturer, TargetHeatingCoolingState, TargetTemperature, TemperatureDisplayUnits } = this.Characteristic;
 
-    this.service = this.accessory.getService(this.platform.Service.Thermostat)
-      || this.accessory.addService(this.platform.Service.Thermostat, 'Thermostat', 'thermostat');
+    this.accessory.getService(this.Service.AccessoryInformation)!.setCharacteristic(Manufacturer, 'Salus');
+    this.service = this.accessory.getService(this.Service.Thermostat)
+      || this.accessory.addService(this.Service.Thermostat, 'Thermostat', 'thermostat');
 
-    this.service.getCharacteristic(this.platform.Characteristic.TemperatureDisplayUnits)
-      .updateValue(this.platform.Characteristic.TemperatureDisplayUnits.CELSIUS);
-    this.service.getCharacteristic(this.platform.Characteristic.CurrentTemperature).setProps({
-      minValue: -100,
-      maxValue: 100,
-      minStep: 0.1,
+    this.service.getCharacteristic(TemperatureDisplayUnits).updateValue(TemperatureDisplayUnits.CELSIUS);
+    this.service.getCharacteristic(CurrentTemperature).setProps({ minValue: -100, maxValue: 100, minStep: 0.1 });
+    this.service.getCharacteristic(TargetTemperature)
+      .setProps({ minValue: 5, maxValue: 40, minStep: 0.5 })
+      .onSet(value => this.write(() => this.thermostat.setTemperature(Number(value) * 100)));
+    this.service.getCharacteristic(TargetHeatingCoolingState).setProps({
+      perms: [api.hap.Perms.PAIRED_READ, api.hap.Perms.NOTIFY],
     });
-    this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature).setProps({
-      minValue: LOWEST_SETPOINT,
-      maxValue: 40,
-      minStep: 0.5,
-    }).onSet(this.onTargetTemperatureSet.bind(this));
-    this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).setProps({
-      perms: [this.platform.api.hap.Perms.PAIRED_READ, this.platform.api.hap.Perms.NOTIFY]});
   }
 
-  /** Takes over the state of a gateway poll that was started at `readAt`. */
-  update(device: DeviceWithProps, readAt: number) {
-    if (this.device?.device.deviceName !== device.device.deviceName) {
-      this.service.setCharacteristic(this.platform.Characteristic.Name, device.device.deviceName);
-    }
-    this.device = device;
-    this.updateInformation(device);
+  update(state: ThermostatState) {
+    const {
+      CurrentHeatingCoolingState, CurrentRelativeHumidity, CurrentTemperature, TargetHeatingCoolingState, TargetTemperature,
+    } = this.Characteristic;
+    this.updateInformation(state);
 
-    if (device.props[Props.OnlineStatus] === 0) {
-      this.setUnreachable('the gateway reports it as offline');
-      return;
+    if (state.temperature !== undefined) {
+      this.service.getCharacteristic(CurrentTemperature).updateValue(state.temperature / 100);
     }
-    if (this.awaitingFreshValues) {
-      this.awaitingFreshValues = false;
-      return;
+    if (state.running) {
+      const values = { off: CurrentHeatingCoolingState.OFF, heat: CurrentHeatingCoolingState.HEAT, cool: CurrentHeatingCoolingState.COOL };
+      this.service.getCharacteristic(CurrentHeatingCoolingState).updateValue(values[state.running]);
     }
-    if (!this.reachable) {
-      this.reachable = true;
-      this.platform.log.info(`[${this.accessory.displayName}] is reachable again`);
+    if (state.humidity !== undefined) {
+      this.service.getCharacteristic(CurrentRelativeHumidity).updateValue(state.humidity);
     }
-    this.updateValues(device.props, readAt >= this.settledAt);
-    this.updateBattery(device);
-    this.logErrors(device);
-  }
 
-  private updateInformation({ device, props }: DeviceWithProps) {
-    const information = this.accessory.getService(this.platform.Service.AccessoryInformation)!
-      .setCharacteristic(this.platform.Characteristic.Model, device.modelIdentifier)
-      .setCharacteristic(this.platform.Characteristic.SerialNumber, device.uniID);
-    // e.g. 00000047, HomeKit only accepts numbers
-    const firmware = String(props[Props.FirmwareVersion] ?? '');
-    if (/^\d+$/.test(firmware)) {
-      information.setCharacteristic(this.platform.Characteristic.FirmwareRevision, String(Number(firmware)));
+    const cooling = state.activeMode === 'cool';
+    this.updateLimits(cooling ? state.coolingLimits : state.heatingLimits);
+    const setpoint = cooling ? state.coolingSetpoint : state.heatingSetpoint;
+    if (setpoint !== undefined) {
+      this.service.getCharacteristic(TargetTemperature).updateValue(setpoint / 100);
     }
-  }
-
-  private updateBattery({ device, props }: DeviceWithProps) {
-    const level = props[Props.BatteryLevel];
-    // wired models don't have a battery
-    if (!/RF/i.test(device.modelIdentifier) || typeof level !== 'number') {
-      return;
+    if (state.mode) {
+      const values = {
+        off: TargetHeatingCoolingState.OFF,
+        heat: TargetHeatingCoolingState.HEAT,
+        cool: TargetHeatingCoolingState.COOL,
+        auto: TargetHeatingCoolingState.AUTO,
+      };
+      this.service.getCharacteristic(TargetHeatingCoolingState).updateValue(values[state.mode]);
     }
-    const { Battery } = this.platform.Service;
-    const { StatusLowBattery } = this.platform.Characteristic;
-    this.batteryService ??= this.accessory.getService(Battery) || this.accessory.addService(Battery, 'Battery', 'battery');
-    this.batteryService.getCharacteristic(StatusLowBattery).updateValue(
-      level <= 1 || props[Props.BatteryError] === 1
-        ? StatusLowBattery.BATTERY_LEVEL_LOW
-        : StatusLowBattery.BATTERY_LEVEL_NORMAL,
-    );
-  }
-
-  /** Logs the error codes of the thermostat whenever they change. */
-  private logErrors({ props }: DeviceWithProps) {
-    const errors = Object.keys(props)
-      .filter(key => /^Error\d+$/.test(key) && props[key] === 1)
-      .sort()
-      .map(key => key === Props.BatteryError ? `${key} (battery low)` : key)
-      .join(', ');
-    if (errors && errors !== this.activeErrors) {
-      this.platform.log.warn(`[${this.accessory.displayName}] reports: ${errors}`);
-    } else if (!errors && this.activeErrors) {
-      this.platform.log.info(`[${this.accessory.displayName}] no longer reports an error`);
-    }
-    this.activeErrors = errors;
+    this.updateBattery(state.lowBattery);
   }
 
   /** Shows "No Response" in Apple Home until there are fresh values. */
-  setUnreachable(reason: string) {
-    if (this.reachable) {
-      this.platform.log.warn(`[${this.accessory.displayName}] is not reachable: ${reason}`);
-    }
-    this.reachable = false;
-    this.awaitingFreshValues = true;
-    const error = this.hapError('SERVICE_COMMUNICATION_FAILURE');
+  setUnreachable() {
+    const { HapStatusError, HAPStatus } = this.api.hap;
+    const error = new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     for (const characteristic of [...this.service.characteristics, ...this.batteryService?.characteristics ?? []]) {
-      if (characteristic.UUID !== this.platform.Characteristic.Name.UUID) {
+      if (characteristic.UUID !== this.Characteristic.Name.UUID) {
         characteristic.updateValue(error);
       }
     }
   }
 
-  private hapError(status: 'SERVICE_COMMUNICATION_FAILURE' | 'NOT_ALLOWED_IN_CURRENT_STATE') {
-    const { HapStatusError, HAPStatus } = this.platform.api.hap;
-    return new HapStatusError(HAPStatus[status]);
-  }
-
-  async onTargetTemperatureSet(value: CharacteristicValue) {
-    const name = this.accessory.displayName;
-    if (!this.device || !this.reachable) {
-      this.platform.log.warn(`[${name}] is not reachable, the temperature was not changed`);
-      throw this.hapError('SERVICE_COMMUNICATION_FAILURE');
-    }
-    const props = this.getWritableSetpoints();
-    if (props.length === 0) {
-      this.platform.log.warn(`[${name}] is in standby or off, the temperature was not changed`);
-      throw this.hapError('NOT_ALLOWED_IN_CURRENT_STATE');
-    }
-
-    const { device } = this.device;
-    const temperature = Math.round(Number(value) * 2) / 2;
+  /** Runs a change and reports a failure to HomeKit. */
+  private async write(change: () => Promise<void>) {
     try {
-      await Promise.all(props.map(prop => this.salusConnect.setProperty(device, prop, temperature * 100)));
-      this.settledAt = Date.now() + SETTLE_TIME;
-      this.platform.refreshAfterWrite();
+      await change();
     } catch (e) {
-      this.platform.log.error(`[${name}] could not set the temperature: ${e instanceof Error ? e.message : e}`);
-      throw this.hapError('SERVICE_COMMUNICATION_FAILURE');
+      const { HapStatusError, HAPStatus } = this.api.hap;
+      throw new HapStatusError(e instanceof ThermostatError && e.reason === 'not-allowed'
+        ? HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE
+        : HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
   }
 
-  /** The setpoints to write in the current mode, none in standby: that would overwrite the frost protection temperature. */
-  private getWritableSetpoints(): Props[] {
-    if (this.device?.props.HoldType === HoldType.StandBy) {
-      return [];
+  private updateInformation(state: ThermostatState) {
+    const { FirmwareRevision, Model, Name, SerialNumber } = this.Characteristic;
+    const information = this.accessory.getService(this.Service.AccessoryInformation)!
+      .setCharacteristic(Model, state.model)
+      .setCharacteristic(SerialNumber, state.serialNumber);
+    if (state.firmware) {
+      information.setCharacteristic(FirmwareRevision, state.firmware);
     }
-    switch (this.device?.props.SystemMode) {
-      case SystemMode.Cool:
-        return [Props.SetCoolingSetpoint];
-      case SystemMode.Heat:
-      case SystemMode.EmergencyHeating:
-        return [Props.SetHeatingSetpoint];
-      case SystemMode.Auto:
-        return [Props.SetAutoCoolingSetpoint, Props.SetAutoHeatingSetpoint];
-      case SystemMode.Off:
-      default:
-        return [];
+    if (this.service.getCharacteristic(Name).value !== state.name) {
+      this.service.setCharacteristic(Name, state.name);
     }
   }
 
-  private updateValues(props: DeviceProps, setpointSettled: boolean) {
-    this.platform.log.debug(`Updating values [${this.accessory.displayName}]\n${JSON.stringify(props, Object.values(Props), 4)}`);
-    const holdType = props.HoldType as HoldType | undefined;
-    // Current
-    if (typeof props.LocalTemperature_x100 === 'number') {
-      this.service.getCharacteristic(this.platform.Characteristic.CurrentTemperature)
-        .updateValue(props.LocalTemperature_x100 / 100);
+  private updateBattery(low: boolean | undefined) {
+    if (low === undefined) {
+      return;
     }
-
-    if (isEnumValue(RunningState, props.RunningState)) {
-      const state = (() => {
-        if (holdType === HoldType.StandBy) {
-          return this.platform.Characteristic.CurrentHeatingCoolingState.OFF;
-        }
-        switch (props.RunningState as RunningState) {
-          case RunningState.Heat:
-            return this.platform.Characteristic.CurrentHeatingCoolingState.HEAT;
-          case RunningState.Cool:
-            return this.platform.Characteristic.CurrentHeatingCoolingState.COOL;
-          case RunningState.Off:
-          default:
-            return this.platform.Characteristic.CurrentHeatingCoolingState.OFF;
-        }
-      })();
-      this.service.getCharacteristic(this.platform.Characteristic.CurrentHeatingCoolingState).updateValue(state);
-    }
-    if (props.SunnySetpoint_x100) {
-      this.service.getCharacteristic(this.platform.Characteristic.CurrentRelativeHumidity)
-        .updateValue(props.SunnySetpoint_x100);
-    }
-
-    // Target
-    const cooling = props.SystemMode === SystemMode.Cool;
-    this.updateLimits(
-      cooling ? props.MinCoolSetpoint_x100 : props.MinHeatSetpoint_x100,
-      cooling ? props.MaxCoolSetpoint_x100 : props.MaxHeatSetpoint_x100,
-    );
-    const setpoint = cooling ? props.CoolingSetpoint_x100 : props.HeatingSetpoint_x100;
-    if (typeof setpoint === 'number' && setpointSettled) {
-      this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature).updateValue(setpoint / 100);
-    }
-    if (isEnumValue(SystemMode, props.SystemMode)) {
-      const state = (() => {
-        if (holdType === HoldType.StandBy) {
-          return this.platform.Characteristic.CurrentHeatingCoolingState.OFF;
-        }
-        switch (props.SystemMode as SystemMode) {
-          case SystemMode.Auto:
-            return this.platform.Characteristic.TargetHeatingCoolingState.AUTO;
-          case SystemMode.Cool:
-            return this.platform.Characteristic.TargetHeatingCoolingState.COOL;
-          case SystemMode.EmergencyHeating:
-          case SystemMode.Heat:
-            return this.platform.Characteristic.TargetHeatingCoolingState.HEAT;
-          case SystemMode.Off:
-          default:
-            return this.platform.Characteristic.TargetHeatingCoolingState.OFF;
-        }
-      })();
-      this.service.getCharacteristic(this.platform.Characteristic.TargetHeatingCoolingState).updateValue(state);
-    }
+    const { StatusLowBattery } = this.Characteristic;
+    this.batteryService ??= this.accessory.getService(this.Service.Battery)
+      || this.accessory.addService(this.Service.Battery, 'Battery', 'battery');
+    this.batteryService.getCharacteristic(StatusLowBattery)
+      .updateValue(low ? StatusLowBattery.BATTERY_LEVEL_LOW : StatusLowBattery.BATTERY_LEVEL_NORMAL);
   }
 
   /** Uses the limits of the device, they differ between heating and cooling. */
-  private updateLimits(min: CharacteristicValue | undefined, max: CharacteristicValue | undefined) {
-    if (typeof min !== 'number' || typeof max !== 'number' || min >= max) {
+  private updateLimits(limits: SetpointLimits | undefined) {
+    if (!limits) {
       return;
     }
-    const target = this.service.getCharacteristic(this.platform.Characteristic.TargetTemperature);
-    const minValue = Math.min(min / 100, LOWEST_SETPOINT);
-    const maxValue = max / 100;
+    const target = this.service.getCharacteristic(this.Characteristic.TargetTemperature);
+    const minValue = limits.min / 100;
+    const maxValue = limits.max / 100;
     if (target.props.minValue !== minValue || target.props.maxValue !== maxValue) {
       // a value outside of the new limits would be logged as a warning
       const clamped = Math.min(maxValue, Math.max(minValue, Number(target.value)));

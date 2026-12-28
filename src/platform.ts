@@ -1,7 +1,8 @@
-import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
+import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig } from 'homebridge';
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
-import { SalusSQ610Accessory, SETTLE_TIME } from './platformAccessory';
+import { SalusSQ610Accessory } from './platformAccessory';
+import { SETTLE_TIME, Thermostat } from './Thermostat';
 import type { DeviceWithProps } from './SalusConnect';
 import { SalusConnect } from './SalusConnect';
 
@@ -22,9 +23,6 @@ const REFRESH_AFTER_WRITE = SETTLE_TIME + 500;
  * parse the user config and discover/register accessories with Homebridge.
  */
 export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
-  public readonly Service: typeof Service;
-  public readonly Characteristic: typeof Characteristic;
-
   private readonly ip_address: string;
   private readonly eu_id: string;
   private readonly refreshTime: number;
@@ -33,7 +31,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   // this is used to track restored cached accessories
   public readonly accessories: PlatformAccessory[] = [];
   // thermostats by accessory UUID
-  private readonly thermostats = new Map<string, SalusSQ610Accessory>();
+  private readonly thermostats = new Map<string, Thermostat>();
 
   private salusConnect?: SalusConnect;
   private pollTimer?: ReturnType<typeof setTimeout>;
@@ -54,9 +52,6 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     this.eu_id = String(this.config.eu_id ?? '').trim();
     this.refreshTime = this.getRefreshTime();
     this.thermostatModels = ['SQ610', 'IT600THERM'];
-
-    this.Service = api.hap.Service;
-    this.Characteristic = api.hap.Characteristic;
 
     this.api.on('didFinishLaunching', () => {
       this.start();
@@ -105,7 +100,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
     });
     for (const accessory of this.accessories) {
       delete accessory.context.device; // versions before 3.0.0 cached the raw gateway data here
-      this.thermostats.set(accessory.UUID, new SalusSQ610Accessory(this, accessory, this.salusConnect));
+      this.addThermostat(this.salusConnect, accessory);
     }
     this.poll();
   }
@@ -137,7 +132,7 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   }
 
   /** Reads the values again as soon as the gateway had the time to apply a change. */
-  refreshAfterWrite() {
+  private refreshAfterWrite() {
     this.refreshAt = Date.now() + REFRESH_AFTER_WRITE;
     if (!this.pollRunning) {
       this.scheduleNextPoll();
@@ -195,11 +190,16 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
   private addAccessory(salusConnect: SalusConnect, uuid: string, device: DeviceWithProps, readAt: number) {
     this.log.info('Adding new accessory:', device.device.deviceName);
     const accessory = new this.api.platformAccessory(device.device.deviceName, uuid);
-    const thermostat = new SalusSQ610Accessory(this, accessory, salusConnect);
-    thermostat.update(device, readAt);
-    this.thermostats.set(uuid, thermostat);
+    this.addThermostat(salusConnect, accessory).update(device, readAt);
     this.accessories.push(accessory);
     this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+  }
+
+  private addThermostat(salusConnect: SalusConnect, accessory: PlatformAccessory): Thermostat {
+    const thermostat = new Thermostat(accessory.displayName, this.log, salusConnect, () => this.refreshAfterWrite());
+    thermostat.views.push(new SalusSQ610Accessory(this.api, accessory, thermostat));
+    this.thermostats.set(accessory.UUID, thermostat);
+    return thermostat;
   }
 
   /** The gateway sometimes sends incomplete lists, so an accessory is only removed if it is missing for a while. */

@@ -13,3 +13,11 @@ export class GatewayHttpError extends Error {
     this.name = 'GatewayHttpError';
   }
 }
+
+/** A thermostat did not accept a change. */
+export class ThermostatError extends Error {
+  constructor(public readonly reason: 'unreachable' | 'not-allowed', message: string) {
+    super(message);
+    this.name = 'ThermostatError';
+  }
+}

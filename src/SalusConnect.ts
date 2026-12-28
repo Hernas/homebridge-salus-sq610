@@ -276,10 +276,3 @@ export class SalusConnect {
     this.log?.debug(`Response: ${JSON.stringify(response, undefined, 4)}`);
   }
 }
-
-export function isEnumValue<T extends Record<string, string | number>>(
-  enumObj: T,
-  value: unknown,
-): value is T[keyof T] {
-  return Object.values(enumObj).includes(value as T[keyof T]);
-}
