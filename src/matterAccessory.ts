@@ -6,8 +6,8 @@ const DEFAULT_LIMITS: SetpointLimits = { min: 500, max: 3500 };
 
 type Clusters = Record<string, Record<string, unknown>>;
 
-/** Shows a thermostat with Matter. */
-export class SalusMatterAccessory implements ThermostatView {
+/** Registers a Matter accessory and keeps its state up to date. */
+abstract class SalusMatterAccessory implements ThermostatView {
   private registered = false;
   private failed = false;
   private removed = false;
@@ -18,25 +18,33 @@ export class SalusMatterAccessory implements ThermostatView {
   private queue: Promise<void> = Promise.resolve();
 
   constructor(
-    private readonly matter: MatterAPI,
+    protected readonly matter: MatterAPI,
     private readonly log: Logger,
-    private readonly uuid: string,
-    private readonly thermostat: Thermostat,
+    protected readonly uuid: string,
     /** The accessory is known from the last run, Homebridge already shows it with its old state. */
     private readonly cached: boolean,
   ) {}
 
+  protected abstract getAccessory(state: ThermostatState): MatterAccessory;
+
+  /** The state by cluster, empty if the thermostat does not have it. */
+  protected abstract getClusters(state: ThermostatState): Clusters;
+
   update(state: ThermostatState) {
     this.enqueue(async () => {
+      const clusters = this.getClusters(state);
+      if (Object.keys(clusters).length === 0) {
+        return;
+      }
       if (!this.registered) {
-        await this.register(state);
+        await this.register(state, Object.keys(clusters)[0]);
       }
       const information = JSON.stringify([state.name, state.model, state.firmware]);
       if (information !== this.information) {
         this.information = information;
         await this.matter.updatePlatformAccessories([this.getAccessory(state)]);
       }
-      await this.send({ bridgedDeviceBasicInformation: { reachable: true }, ...this.getClusters(state) });
+      await this.send({ bridgedDeviceBasicInformation: { reachable: true }, ...clusters });
     });
   }
 
@@ -76,10 +84,10 @@ export class SalusMatterAccessory implements ThermostatView {
     });
   }
 
-  private async register(state: ThermostatState) {
+  private async register(state: ThermostatState, mainCluster: string) {
     await this.matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [this.getAccessory(state)]);
     // Homebridge only logs it if it refuses an accessory
-    if (!await this.matter.getAccessoryState(this.uuid, 'thermostat')) {
+    if (!await this.matter.getAccessoryState(this.uuid, mainCluster)) {
       throw new Error(`${state.name} was not registered, see the messages above`);
     }
     this.registered = true;
@@ -98,21 +106,57 @@ export class SalusMatterAccessory implements ThermostatView {
     }
   }
 
-  private getAccessory(state: ThermostatState): MatterAccessory {
-    const { deviceRequirements, deviceTypes } = this.matter;
-    // without this, Homebridge adds an auto mode to every thermostat that heats and cools
-    const thermostatServer = deviceRequirements.Thermostat.ThermostatServer.with('Heating', 'Cooling');
+  /** The state of a cluster was changed by a controller, so it has to be sent again. */
+  protected invalidate(cluster: string) {
+    this.sent.delete(cluster);
+  }
+
+  protected getInformation(state: ThermostatState) {
     return {
       UUID: this.uuid,
       displayName: state.name,
-      deviceType: state.humidity === undefined
-        ? deviceTypes.Thermostat.with(thermostatServer)
-        : deviceTypes.Thermostat.with(thermostatServer, deviceTypes.HumiditySensor.behaviors.relativeHumidityMeasurement),
       manufacturer: 'Salus',
       model: state.model,
       serialNumber: state.serialNumber,
       firmwareRevision: state.firmware,
       context: {},
+    };
+  }
+}
+
+/**
+ * Shows the humidity of a thermostat as a sensor. Apple Home ignores it in the thermostat itself. It is an accessory of
+ * its own and not a part of the thermostat, controllers are picky about composed accessories.
+ */
+export class HumidityMatterAccessory extends SalusMatterAccessory {
+  protected getAccessory(state: ThermostatState): MatterAccessory {
+    return {
+      ...this.getInformation(state),
+      deviceType: this.matter.deviceTypes.HumiditySensor,
+      clusters: this.getClusters(state),
+    };
+  }
+
+  protected getClusters(state: ThermostatState): Clusters {
+    return state.humidity === undefined ? {} : { relativeHumidityMeasurement: { measuredValue: state.humidity * 100 } };
+  }
+}
+
+/** Shows a thermostat with Matter. */
+export class ThermostatMatterAccessory extends SalusMatterAccessory {
+  constructor(matter: MatterAPI, log: Logger, uuid: string, cached: boolean, private readonly thermostat: Thermostat) {
+    super(matter, log, uuid, cached);
+  }
+
+  protected getAccessory(state: ThermostatState): MatterAccessory {
+    const { deviceRequirements, deviceTypes } = this.matter;
+    // without this, Homebridge adds an auto mode to every thermostat that heats and cools
+    const thermostatServer = deviceRequirements.Thermostat.ThermostatServer.with('Heating', 'Cooling');
+    return {
+      ...this.getInformation(state),
+      deviceType: state.humidity === undefined
+        ? deviceTypes.Thermostat.with(thermostatServer)
+        : deviceTypes.Thermostat.with(thermostatServer, deviceTypes.HumiditySensor.behaviors.relativeHumidityMeasurement),
       clusters: this.getClusters(state),
       handlers: {
         thermostat: {
@@ -131,12 +175,11 @@ export class SalusMatterAccessory implements ThermostatView {
     try {
       await change();
     } finally {
-      // the controller changed the state, so it has to be sent again
-      this.sent.delete('thermostat');
+      this.invalidate('thermostat');
     }
   }
 
-  private getClusters(state: ThermostatState): Clusters {
+  protected getClusters(state: ThermostatState): Clusters {
     const { SystemMode } = this.matter.types.Thermostat;
     const heating = this.getSetpoint(state.heatingSetpoint, state.heatingLimits);
     const cooling = this.getSetpoint(state.coolingSetpoint, state.coolingLimits);

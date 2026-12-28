@@ -1,11 +1,12 @@
 import { thermostat } from './helpers/devices';
 import { FakeMatter } from './helpers/FakeMatter';
-import { TestPlatform, uuidOf } from './helpers/testPlatform';
+import { TestPlatform, hap, uuidOf } from './helpers/testPlatform';
 
 const OFF = 0;
 const COOL = 3;
 const HEAT = 4;
 const uuid = uuidOf(thermostat(1));
+const humidityUUID = hap.uuid.generate(`${uuid}-humidity`);
 
 let matter: FakeMatter;
 let test: TestPlatform;
@@ -32,7 +33,8 @@ describe('registration', () => {
   it('registers all thermostats without an auto mode', async () => {
     await test.setup([thermostat(1), thermostat(2)]);
     await test.launch();
-    expect([...matter.accessories.values()].map(accessory => accessory.displayName)).toEqual(['Room 1', 'Room 2']);
+    expect([...matter.accessories.values()].map(({ displayName, deviceType }) => `${displayName}: ${deviceType.name}`).sort())
+      .toEqual(['Room 1: HumiditySensor', 'Room 1: Thermostat', 'Room 2: HumiditySensor', 'Room 2: Thermostat']);
     expect(matter.accessories.get(uuid)).toMatchObject({
       manufacturer: 'Salus',
       model: 'SQ610RFNH(WB)',
@@ -41,7 +43,7 @@ describe('registration', () => {
       deviceType: { servers: [['Heating', 'Cooling'], 'relativeHumidityMeasurement'] },
     });
     await test.poll();
-    expect(matter.registerPlatformAccessories).toHaveBeenCalledTimes(2);
+    expect(matter.registerPlatformAccessories).toHaveBeenCalledTimes(4);
   });
 
   it('registers cached accessories again and replaces their old state', async () => {
@@ -51,7 +53,7 @@ describe('registration', () => {
     test.addCachedAccessory('Room 1', uuid);
     test.platform.configureMatterAccessory({ UUID: uuid, displayName: 'Room 1' } as never);
     await test.launch();
-    expect(matter.registerPlatformAccessories).toHaveBeenCalledTimes(1);
+    expect(matter.registerPlatformAccessories).toHaveBeenCalledTimes(2);
     expect(matter.state(uuid)).toMatchObject({ localTemperature: 2050, systemMode: HEAT });
   });
 
@@ -59,8 +61,8 @@ describe('registration', () => {
     matter.registerError = new Error('Matter server did not start');
     await launchWith({});
     await pollTimes(2);
-    expect(matter.registerPlatformAccessories).toHaveBeenCalledTimes(1);
-    expect(test.log.error).toHaveBeenCalledTimes(1);
+    expect(matter.registerPlatformAccessories).toHaveBeenCalledTimes(2);
+    expect(test.log.error).toHaveBeenCalledTimes(2);
     expect(test.registered.length).toBe(1);
   });
 
@@ -68,7 +70,9 @@ describe('registration', () => {
     matter.refuse = true;
     await launchWith({});
     await test.poll();
-    expect(test.log.error.mock.calls).toEqual([[expect.stringContaining('was not registered')]]);
+    expect(test.log.error.mock.calls).toEqual([
+      [expect.stringContaining('was not registered')], [expect.stringContaining('was not registered')],
+    ]);
     expect(matter.updates).toEqual([]);
   });
 });
@@ -108,8 +112,20 @@ describe('state', () => {
     expect(matter.state(uuid, 'powerSource')).toMatchObject({ batChargeLevel });
   });
 
+  it('shows the humidity as a sensor', async () => {
+    const device = await launchWith({});
+    expect(matter.state(humidityUUID, 'relativeHumidityMeasurement')).toEqual({ measuredValue: 5300 });
+    device.sIT600TH.SunnySetpoint_x100 = 61;
+    await test.poll();
+    expect(matter.state(humidityUUID, 'relativeHumidityMeasurement')).toEqual({ measuredValue: 6100 });
+    device.sZDOInfo.OnlineStatus_i = 0;
+    await test.poll();
+    expect(matter.state(humidityUUID, 'bridgedDeviceBasicInformation')).toEqual({ reachable: false });
+  });
+
   it('has no battery and humidity if the device has none', async () => {
     await launchWith({ SunnySetpoint_x100: 0 }, { model: 'SQ610' });
+    expect(matter.accessories.has(humidityUUID)).toBe(false);
     expect(Object.keys(matter.accessories.get(uuid).clusters)).toEqual(['thermostat', 'bridgedDeviceBasicInformation']);
   });
 
@@ -165,7 +181,7 @@ describe('reachability', () => {
     expect(matter.unregistered).toEqual([]);
     await test.poll();
     await new Promise(resolve => setTimeout(resolve, 10));
-    expect(matter.unregistered).toEqual([uuid]);
+    expect(matter.unregistered.sort()).toEqual([uuid, humidityUUID].sort());
   });
 });
 

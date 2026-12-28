@@ -36,6 +36,7 @@ Salus plugin for [HomeBridge](https://github.com/nfarina/homebridge) using a the
 
 The thermostats are also available with Matter if it is enabled for the bridge of this plugin in the Homebridge settings. Pair the bridge with the code Homebridge shows for it.
 
+* The humidity is shown as a sensor of its own with the name of the thermostat.
 * With HomeKit and Matter enabled, every thermostat appears twice. Disable HomeKit (HAP) for the bridge once Matter works for you.
 * Matter thermostats are new devices for Apple Home, rooms, scenes and automations have to be set up again.
 * Changes that are not possible, like selecting cooling while the system is heating, jump back without an error message.

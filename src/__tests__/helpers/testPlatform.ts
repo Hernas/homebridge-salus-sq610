@@ -76,7 +76,7 @@ export class TestPlatform {
     while ((this.platform as any).pollRunning) {
       await new Promise(resolve => setTimeout(resolve, 5));
     }
-    await Promise.all([...(this.platform as any).matterAccessories.values()].map(accessory => accessory.idle()));
+    await Promise.all([...(this.platform as any).matterAccessories.values()].flat().map(accessory => accessory.idle()));
   }
 
   async teardown() {
