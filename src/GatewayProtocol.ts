@@ -1,5 +1,4 @@
 import * as crypto from 'crypto';
-import * as pkcs7 from 'pkcs7-padding';
 
 // Gateways on newer firmware answer requests they cannot handle with a fixed 33-byte frame:
 //   bytes 0-27 encrypted payload, byte 28 sequence counter, bytes 29-31 session tag,
@@ -51,10 +50,7 @@ export class AesCbcProtocol implements GatewayProtocol {
 
   encrypt(msg: string): Buffer {
     const cipher = crypto.createCipheriv(this.cipher_alg, this.key, CBC_IV);
-    cipher.setAutoPadding(false);
-    const paddedData = pkcs7.pad(Buffer.from(msg));
-    //no cipher.final(), otherwise it does not work anymore
-    return cipher.update(paddedData);
+    return Buffer.concat([cipher.update(msg, 'utf8'), cipher.final()]); // adds the PKCS#7 padding
   }
 
   decrypt(raw: Buffer): string {

@@ -52,6 +52,11 @@ export default [{
             exceptAfterSingleLine: true,
         }],
 
+        // homebridge is an ES module that is only available as a type here. Use `api.hap` for runtime values.
+        "@typescript-eslint/consistent-type-imports": "error",
+        "@typescript-eslint/no-restricted-imports": ["error", {
+            paths: [{ name: "homebridge", allowTypeImports: true, message: "Use api.hap for runtime values." }],
+        }],
         "@typescript-eslint/explicit-function-return-type": "off",
         "@typescript-eslint/no-non-null-assertion": "off",
         "@typescript-eslint/explicit-module-boundary-types": "off",

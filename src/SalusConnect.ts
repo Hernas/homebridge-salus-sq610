@@ -1,26 +1,8 @@
-import axios from 'axios';
-import { CharacteristicValue, Logger } from 'homebridge';
-import {Mutex} from 'async-mutex';
-import { GatewayProtocol, UnsupportedProtocolFrameError, getCandidateProtocols, getFrame33Trailer } from './GatewayProtocol';
-
-
-export function getKnownProperties(props: Map<string, CharacteristicValue>): Record<Props, CharacteristicValue> {
-  return {
-    [Props.Temperature]: props[Props.Temperature],
-    [Props.Humidity]: props[Props.Humidity],
-    [Props.HeatingSetpoint]: props[Props.HeatingSetpoint],
-    [Props.CoolingSetpoint]: props[Props.CoolingSetpoint],
-    [Props.RunningState]: props[Props.RunningState],
-    [Props.HoldType]: props[Props.HoldType],
-    [Props.SetHeatingSetpoint]: props[Props.SetHeatingSetpoint],
-    [Props.SetCoolingSetpoint]: props[Props.SetCoolingSetpoint],
-    [Props.SetHoldType]: props[Props.SetHoldType],
-    [Props.SystemMode]: props[Props.SystemMode],
-    [Props.SetAutoHeatingSetpoint]: props[Props.SetAutoHeatingSetpoint],
-    [Props.SetAutoCoolingSetpoint]: props[Props.SetAutoCoolingSetpoint],
-    [Props.SetSystemMode]: props[Props.SetSystemMode],
-  };
-}
+import type { CharacteristicValue, Logger } from 'homebridge';
+import type { GatewayProtocol } from './GatewayProtocol';
+import { UnsupportedProtocolFrameError, getCandidateProtocols, getFrame33Trailer } from './GatewayProtocol';
+import { GatewayConnectionError, GatewayHttpError } from './errors';
+import { RequestQueue } from './RequestQueue';
 
 export enum Props {
   Temperature = 'LocalTemperature_x100',
@@ -35,9 +17,31 @@ export enum Props {
   SetAutoCoolingSetpoint = 'SetAutoCoolingSetpoint_x100',
   SetHoldType = 'SetHoldType',
   SystemMode = 'SystemMode',
+  OnlineStatus = 'OnlineStatus_i',
+  BatteryLevel = 'BatteryLevel',
+  BatteryError = 'Error32',
+  MinHeatSetpoint = 'MinHeatSetpoint_x100',
+  MaxHeatSetpoint = 'MaxHeatSetpoint_x100',
+  MinCoolSetpoint = 'MinCoolSetpoint_x100',
+  MaxCoolSetpoint = 'MaxCoolSetpoint_x100',
+  FirmwareVersion = 'FirmwareVersion',
   SetSystemMode = 'SetSystemMode',
 }
 
+/** All values of a device by name. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type DeviceProps = Record<string, any>;
+
+function flatten(value: object | null, result: DeviceProps = {}): DeviceProps {
+  for (const [key, child] of Object.entries(value ?? {})) {
+    if (typeof child === 'object') {
+      flatten(child, result);
+    } else {
+      result[key] = child;
+    }
+  }
+  return result;
+}
 
 export class Device {
   public readonly deviceType;
@@ -58,111 +62,97 @@ export class Device {
 }
 
 export class DeviceWithProps {
-  public readonly props: Map<string, CharacteristicValue>;
+  public readonly props: DeviceProps;
   public readonly device: Device;
 
-  constructor(device: Device, props: Map<string, CharacteristicValue>) {
+  constructor(device: Device, props: DeviceProps) {
     this.device = device;
     this.props = props;
   }
 }
+
+// a late first attempt is still made, so a change is not dropped only because many are waiting
+const MIN_TIMEOUT = 2000;
 
 export class SalusConnect {
   private host: string;
   private eu_id: string;
   private thermostatModels: string[];
   private log?: Logger;
-  private port: number;
   private timeout:number;
   private protocol?: GatewayProtocol;
-  private static lock: Mutex = new Mutex();
+  private readonly queue = new RequestQueue();
 
   constructor(
-    { ip_address, eu_id, thermostatModels = [], log}:
-      { ip_address: string; eu_id: string; thermostatModels: string[]; log?: Logger },
+    { ip_address, eu_id, thermostatModels = [], log, timeout = 5000 }:
+      { ip_address: string; eu_id: string; thermostatModels: string[]; log?: Logger; timeout?: number },
   ) {
     this.host = ip_address;
     this.eu_id = eu_id;
     this.log = log;
     this.thermostatModels = thermostatModels;
-    this.port = 80;
-    this.timeout = 5000; // ms
+    this.timeout = timeout; // ms
   }
 
+  /**
+   * Sends a request to the gateway, one at a time. A second attempt is made if the gateway could not be reached. It is
+   * queued again, so requests that are already waiting are not held up by it.
+   *
+   * With a `deadline` (in terms of `performance.now()`) the timeouts are shortened to meet it, and there is no second
+   * attempt if it is too close.
+   */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async makeEncryptedRequest(command:string, requestBody:any) {
-    await SalusConnect.lock.acquire();
-
+  async makeEncryptedRequest(command: string, requestBody: any, deadline = Infinity) {
+    const attempt = () => this.queue.add(() => this.sendRequest(command, requestBody, deadline));
     try {
-      let responseJson;
-      if (!this.protocol) {
-        const detected = await this.detectProtocol();
-        this.protocol = detected.protocol;
-        if (command === 'read' && requestBody?.requestAttr === 'readall') {
-          // detection already did this request
-          responseJson = detected.response;
-        }
-      }
-
-      try {
-        responseJson ??= await this.exchange(this.protocol, command, requestBody);
-      } catch (e) {
-        if (!axios.isAxiosError(e)) {
-          // the gateway may have been updated while running, detect again on the next request
-          this.log?.warn(`Communication with gateway using ${this.protocol.name} failed, will re-detect encryption protocol`);
-          this.protocol = undefined;
-        }
+      return await attempt();
+    } catch (e) {
+      if (!(e instanceof GatewayConnectionError) || deadline - performance.now() < MIN_TIMEOUT) {
         throw e;
       }
-
-      if (responseJson.status !== 'success') {
-        const reprRequestBody = JSON.stringify(requestBody);
-        this.log?.error(`${command} failed: ${reprRequestBody}`);
-        throw new Error(`iT600 gateway rejected '${command}' command with content '${reprRequestBody}'`);
-      }
-
-      return responseJson;
-    } catch (e) {
-      let message:string;
-      if (e instanceof Error) {
-        message = e.message;
-      } else {
-        message = String(e);
-      }
-      if (axios.isAxiosError(e) && e.code === 'ECONNABORTED') {
-        this.log?.error(`Timeout while connecting to gateway: ${message}`);
-        throw new Error('Error occurred while communicating with iT600 gateway: timeout');
-      } else if (axios.isAxiosError(e)) {
-        throw new Error('Error occurred while communicating with iT600 gateway: check if you have specified host/IP address correctly');
-      } else {
-        this.log?.error(`Exception ${message}, ${e}`);
-        throw new Error(message);
-      }
-    } finally {
-      SalusConnect.lock.release();
+      this.log?.debug(`${e.message}, trying again`);
+      return attempt();
     }
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async exchange(protocol: GatewayProtocol, command:string, requestBody:any) {
-    const requestUrl = `http://${this.host}:${this.port}/deviceid/${command}`;
+  private async sendRequest(command: string, requestBody: any, deadline: number) {
+    let responseJson;
+    if (!this.protocol) {
+      const detected = await this.detectProtocol(deadline);
+      this.protocol = detected.protocol;
+      if (command === 'read' && requestBody?.requestAttr === 'readall') {
+        // detection already did this request
+        responseJson = detected.response;
+      }
+    }
+
+    try {
+      responseJson ??= await this.exchange(this.protocol, command, requestBody, deadline);
+    } catch (e) {
+      if (!(e instanceof GatewayConnectionError || e instanceof GatewayHttpError)) {
+        // the gateway may have been updated while running, detect again on the next request
+        this.log?.warn(`Communication with gateway using ${this.protocol.name} failed, will re-detect encryption protocol`);
+        this.protocol = undefined;
+      }
+      throw e;
+    }
+
+    if (responseJson.status !== 'success') {
+      throw new Error(`iT600 gateway rejected '${command}' command with content '${JSON.stringify(requestBody)}'`);
+    }
+    return responseJson;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async exchange(protocol: GatewayProtocol, command:string, requestBody:any, deadline: number) {
+    const requestUrl = `http://${this.host}/deviceid/${command}`;
     const requestBodyJson = JSON.stringify(requestBody);
 
     //this.log?.debug(`Gateway request: POST ${requestUrl}\n${requestBodyJson}\n`);
     const data = protocol.encrypt(requestBodyJson);
 
-    const response = await axios({
-      method: 'post',
-      url: requestUrl,
-      data: data,
-      headers: {'content-type': 'application/json' },
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity,
-      timeout: this.timeout,
-      responseType: 'arraybuffer',
-    });
-
-    const responseBytes = Buffer.from(response.data);
+    const responseBytes = await this.post(requestUrl, data, deadline);
     const trailer = getFrame33Trailer(responseBytes);
     if (trailer) {
       throw new UnsupportedProtocolFrameError(trailer);
@@ -174,22 +164,50 @@ export class SalusConnect {
     return JSON.parse(responseJsonString);
   }
 
+  private async post(url: string, body: Buffer, deadline: number): Promise<Buffer> {
+    const timeout = Math.round(Math.min(this.timeout, Math.max(MIN_TIMEOUT, deadline - performance.now())));
+    let response: Response;
+    let responseBody: ArrayBuffer;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: new Uint8Array(body),
+        signal: AbortSignal.timeout(timeout), // also covers reading the body
+      });
+      responseBody = await response.arrayBuffer();
+    } catch (e) {
+      const reason = e instanceof Error && e.name === 'TimeoutError'
+        ? `no answer within ${timeout / 1000}s`
+        : 'check if you have specified host/IP address correctly';
+      throw new GatewayConnectionError(`Could not reach the iT600 gateway at ${this.host}: ${reason}`, e);
+    }
+    if (!response.ok) {
+      throw new GatewayHttpError(response.status);
+    }
+    return Buffer.from(responseBody);
+  }
+
   // Gateway firmware versions use different encryption, try each known protocol and keep the one that works.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async detectProtocol(): Promise<{ protocol: GatewayProtocol; response: any }> {
+  private async detectProtocol(deadline: number): Promise<{ protocol: GatewayProtocol; response: any }> {
     let sawProtocolFrame = false;
+    let httpError: GatewayHttpError | undefined;
     for (const protocol of getCandidateProtocols(this.eu_id)) {
       try {
-        const response = await this.exchange(protocol, 'read', { 'requestAttr': 'readall' });
+        const response = await this.exchange(protocol, 'read', { 'requestAttr': 'readall' }, deadline);
         this.log?.info(`Connected to gateway using ${protocol.name} encryption`);
         return { protocol, response };
       } catch (e) {
-        if (axios.isAxiosError(e) && !e.response) {
+        if (e instanceof GatewayConnectionError) {
           // network problem, trying other protocols won't help
           throw e;
         }
         if (e instanceof UnsupportedProtocolFrameError) {
           sawProtocolFrame = true;
+        }
+        if (e instanceof GatewayHttpError) {
+          httpError = e;
         }
         this.log?.debug(`Gateway protocol ${protocol.name} failed: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -197,6 +215,9 @@ export class SalusConnect {
     if (sawProtocolFrame) {
       throw new Error('Gateway is reachable but none of the known encryption protocols worked. '
         + 'New gateway firmware requires the real eu_id from the bottom side of the gateway, check that it is set correctly');
+    }
+    if (httpError) {
+      throw httpError;
     }
     throw new Error('Could not decrypt gateway response with any known encryption protocol, check that eu_id is set correctly');
   }
@@ -208,166 +229,58 @@ export class SalusConnect {
     });
   }
 
-  async connect() {
-
-    try {
-      const allDevices = await this.makeEncryptedRequest('read',
-        {
-          'requestAttr': 'readall',
-        });
-      const gateway = allDevices.id.find(x => x.sGateway && x.sGateway.NetworkLANMAC && x.sGateway.NetworkLANMAC.length > 0) || null;
-
-      if(!gateway) {
-        throw new Error(
-          'Error occurred while communicating with iT600 gateway: response did not contain gateway information',
-        );
-      }
-      return gateway['sGateway']['NetworkLANMAC'];
-    } catch (e) {
-      this.log?.error(String(e));
-      throw new Error(String(e));
-    }
-  }
-
-  async getDevices(retried = false):Promise<DeviceWithProps[]> {
-
-    try {
-      const response = await this.makeEncryptedRequest('read',
-        {
-          'requestAttr': 'readall',
-        });
-      const allDevices = response.id || [];
-      this.log?.debug(`retrieved ${allDevices.length} devices`);
-
-      const result: DeviceWithProps[] = [];
-      allDevices.forEach((element) => {
-
-        // ugly, as it overrides some of the properties like deviceTyoe, but makes it easy for the relevant props
-        const propslist = Object.assign({}, ...function _flatten(o) {
-          return [].concat(...Object.keys(o).map(k => typeof o[k] === 'object' ? _flatten(o[k]) : ({[k]: o[k]})));
-        }(element));
-        let niceName:string = propslist.DeviceName || propslist.UniID;
-        try {
-          const deviceNameObj = JSON.parse(niceName);
-          if(deviceNameObj.deviceName) {
-            niceName = deviceNameObj.deviceName;
-          }
-        } catch(err) {
-          this.log?.debug(String(err));
-        }
-        niceName = niceName.trim();
-        niceName = niceName.replaceAll('/', ' ');
-
-        const device = new Device(propslist.DeviceType, propslist.Endpoint,
-          propslist.UniID, propslist.ModelIdentifier, niceName, element);
-        if (this.isCorrectDevice(device)) {
-          result.push(
-            new DeviceWithProps(device,
-              this.getAllPropertiesLocal(propslist),
-            ),
-          );
-        }
+  async getDevices(): Promise<DeviceWithProps[]> {
+    const response = await this.makeEncryptedRequest('read',
+      {
+        'requestAttr': 'readall',
       });
-      this.log?.debug(`(getDevices): Found ${result.length} supported devices`);
-      return result;
-    } catch (error) {
-      if (axios.isAxiosError(error)) {
-        const status = error.response?.status;
-        if (!retried) {
-          return this.getDevices(true);
-        }
-        throw new Error(`Wrong response status[${status}] for getDevices`);
+    const allDevices = response.id || [];
+    this.log?.debug(`retrieved ${allDevices.length} devices`);
+
+    const result: DeviceWithProps[] = [];
+    for (const element of allDevices) {
+      // ugly, as it overrides some of the properties like deviceType, but makes it easy for the relevant props
+      const props = flatten(element);
+      if (!props.ModelIdentifier || !props.UniID) {
+        this.log?.debug(`Skipping a device without model or id: ${JSON.stringify(element?.data)}`);
+        continue;
       }
-      throw error;
+      const device = new Device(props.DeviceType, props.Endpoint, props.UniID, props.ModelIdentifier, this.getNiceName(props), element);
+      if (this.isCorrectDevice(device)) {
+        result.push(new DeviceWithProps(device, props));
+      }
     }
+    this.log?.debug(`(getDevices): Found ${result.length} supported devices`);
+    return result;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  getAllPropertiesLocal(flatPropsList:any) {
-    const props:Map<string, CharacteristicValue> = new Map();
-    Object.keys(flatPropsList).forEach((key) => {
-      props[key] = flatPropsList[key];
-    });
-    return props;
-  }
-
-  async getAllProperties(device:Device, retried?: boolean): Promise<Map<string, CharacteristicValue>> {
+  // the name is either plain text or JSON like {"deviceName": "Living room"}
+  private getNiceName(props: DeviceProps): string {
+    let name = String(props.DeviceName || props.UniID);
     try {
-      const response = await this.makeEncryptedRequest('read',
-        {
-          'requestAttr': 'deviceid',
-          'id': [{
-            'data': {
-              'DeviceType': device.rawData.data.DeviceType,
-              'Endpoint': device.rawData.data.Endpoint,
-              'UniID': device.rawData.data.UniID,
-            },
-          }],
-        });
-
-      if(response && response.status === 'fail') {
-        throw new Error(`'Wrong response on getAllProperties(${JSON.stringify({ device })}): ${response}'`);
-      }
-
-      const flatList = Object.assign({}, ...function _flatten(o) {
-        return [].concat(...Object.keys(o).map(k => typeof o[k] === 'object' ? _flatten(o[k]) : ({[k]: o[k]})));
-      }(response.id[0]));
-
-      const props:Map<string, CharacteristicValue> = new Map();
-
-      Object.keys(flatList).forEach((key) => {
-        props[key] = flatList[key];
-      });
-
-      return props;
-    } catch (error) {
-      if (axios.isAxiosError(error)) {
-        if (!retried) {
-          return this.getAllProperties(device, true);
-        }
-        throw new Error(`'Wrong response on getAllProperties(${JSON.stringify({ device })}): ${error.response}'`);
-      }
-      throw error;
+      name = JSON.parse(name)?.deviceName || name;
+    } catch {
+      // plain text
     }
+    // HomeKit does not accept an empty name
+    return String(name).replaceAll('/', ' ').trim() || String(props.UniID);
   }
 
-  async setProperty(device: Device, prop: Props, value: CharacteristicValue, retried?: boolean):
-    Promise<{ value: CharacteristicValue }> {
-
-    try {
-      const response = await this.makeEncryptedRequest('write',
-        {
-          'requestAttr': 'write',
-          'id': [{
-            'data': {
-              'DeviceType': device.rawData.data.DeviceType,
-              'Endpoint': device.rawData.data.Endpoint,
-              'UniID': device.rawData.data.UniID,
-            },
-            'sIT600TH': {
-              [prop]: value,
-            },
-          }],
-        });
-
-
-      this.log?.debug(`Response: ${JSON.stringify(response, undefined, 4)}`);
-      return {value};
-    } catch (error) {
-      if (axios.isAxiosError(error)) {
-        if (!retried) {
-          return this.setProperty(device, prop, value, true);
-        }
-        throw new Error(`'Wrong response on setProperty(${JSON.stringify(device)}): ${error.response?.data}'`);
-      }
-      throw error;
-    }
+  async setProperty(device: Device, prop: Props, value: CharacteristicValue, deadline?: number): Promise<void> {
+    const response = await this.makeEncryptedRequest('write',
+      {
+        'requestAttr': 'write',
+        'id': [{
+          'data': {
+            'DeviceType': device.rawData.data.DeviceType,
+            'Endpoint': device.rawData.data.Endpoint,
+            'UniID': device.rawData.data.UniID,
+          },
+          'sIT600TH': {
+            [prop]: value,
+          },
+        }],
+      }, deadline);
+    this.log?.debug(`Response: ${JSON.stringify(response, undefined, 4)}`);
   }
-}
-
-export function isEnumValue<T extends Record<string, string | number>>(
-  enumObj: T,
-  value: unknown,
-): value is T[keyof T] {
-  return Object.values(enumObj).includes(value as T[keyof T]);
 }
