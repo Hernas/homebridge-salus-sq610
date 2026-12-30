@@ -14,7 +14,10 @@ beforeEach(() => {
   matter = new FakeMatter();
   test = new TestPlatform(matter);
 });
-afterEach(() => test.teardown());
+afterEach(async () => {
+  jest.restoreAllMocks();
+  await test.teardown();
+});
 
 async function launchWith(values: Record<string, unknown>, options = {}) {
   const device = thermostat(1, values, options);
@@ -129,6 +132,14 @@ describe('state', () => {
     expect(Object.keys(matter.accessories.get(uuid).clusters)).toEqual(['thermostat', 'bridgedDeviceBasicInformation']);
   });
 
+  it('leaves out values that were missing when it was registered', async () => {
+    const device = await launchWith({ SunnySetpoint_x100: 0, BatteryLevel: undefined });
+    Object.assign(device.sIT600TH, { SunnySetpoint_x100: 53, BatteryLevel: 4 });
+    await test.poll();
+    expect(matter.unknownClusters).toEqual([]);
+    expect(matter.state(humidityUUID, 'relativeHumidityMeasurement')).toEqual({ measuredValue: 5300 });
+  });
+
   it('only sends changes', async () => {
     const device = await launchWith({});
     matter.updates.length = 0;
@@ -159,7 +170,11 @@ describe('reachability', () => {
     device.sZDOInfo.OnlineStatus_i = 1;
     await test.poll();
     expect(reachable()).toBe(false);
+    test.advance(15_000);
+    matter.failUpdates = 1;
     await test.poll();
+    expect(reachable()).toBe(false);
+    await test.poll(); // tries it again
     expect(reachable()).toBe(true);
   });
 
@@ -185,7 +200,28 @@ describe('reachability', () => {
   });
 });
 
+describe('removal', () => {
+  it('also removes an accessory that could not be registered', async () => {
+    matter.registerError = new Error('failed');
+    await test.setup([thermostat(1), thermostat(2)]);
+    await test.launch();
+    test.gateway.devices = [thermostat(2)];
+    await pollTimes(10);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(matter.unregistered.sort()).toEqual([uuid, humidityUUID].sort());
+  });
+});
+
 describe('changes', () => {
+  it.each([HEAT, COOL])('switches a thermostat in auto mode on again (%i)', async (mode) => {
+    await launchWith({ SystemMode: 1 });
+    await matter.write(uuid, 'systemMode', OFF);
+    await matter.write(uuid, 'systemMode', mode);
+    await test.idle();
+    expect(test.gateway.writes).toEqual([{ SetHoldType: 7 }, { SetHoldType: 0 }]);
+    expect(matter.state(uuid).systemMode).toBe(HEAT);
+  });
+
   it('sets the temperature', async () => {
     await launchWith({});
     await matter.write(uuid, 'occupiedHeatingSetpoint', 2130);

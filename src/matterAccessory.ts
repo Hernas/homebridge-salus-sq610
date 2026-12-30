@@ -11,6 +11,8 @@ abstract class SalusMatterAccessory implements ThermostatView {
   private registered = false;
   private failed = false;
   private removed = false;
+  // the clusters of an accessory are fixed when it is registered
+  private registeredClusters: string[] = [];
   // what the controllers were told last, as JSON by cluster
   private readonly sent = new Map<string, string>();
   private information = '';
@@ -37,14 +39,16 @@ abstract class SalusMatterAccessory implements ThermostatView {
         return;
       }
       if (!this.registered) {
-        await this.register(state, Object.keys(clusters)[0]);
+        await this.register(state, Object.keys(clusters));
       }
       const information = JSON.stringify([state.name, state.model, state.firmware]);
       if (information !== this.information) {
-        this.information = information;
         await this.matter.updatePlatformAccessories([this.getAccessory(state)]);
+        this.information = information;
       }
-      await this.send({ bridgedDeviceBasicInformation: { reachable: true }, ...clusters });
+      // e.g. a battery level that was missing at first is shown after the next restart
+      const known = Object.entries(clusters).filter(([cluster]) => this.registeredClusters.includes(cluster));
+      await this.send({ bridgedDeviceBasicInformation: { reachable: true }, ...Object.fromEntries(known) });
     });
   }
 
@@ -61,7 +65,7 @@ abstract class SalusMatterAccessory implements ThermostatView {
     this.enqueue(async () => {
       this.removed = true;
       await this.matter.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [{ UUID: this.uuid } as MatterAccessory]);
-    });
+    }, true); // Homebridge may still have it from the last run
   }
 
   /** Resolves when all pending Matter calls are done. */
@@ -70,9 +74,9 @@ abstract class SalusMatterAccessory implements ThermostatView {
   }
 
   /** An error that nobody handles would end Homebridge. */
-  private enqueue(task: () => Promise<void>) {
+  private enqueue(task: () => Promise<void>, evenIfFailed = false) {
     this.queue = this.queue.then(async () => {
-      if (this.failed || this.removed) {
+      if ((this.failed && !evenIfFailed) || this.removed) {
         return;
       }
       try {
@@ -84,13 +88,14 @@ abstract class SalusMatterAccessory implements ThermostatView {
     });
   }
 
-  private async register(state: ThermostatState, mainCluster: string) {
+  private async register(state: ThermostatState, clusters: string[]) {
     await this.matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [this.getAccessory(state)]);
     // Homebridge only logs it if it refuses an accessory
-    if (!await this.matter.getAccessoryState(this.uuid, mainCluster)) {
+    if (!await this.matter.getAccessoryState(this.uuid, clusters[0])) {
       throw new Error(`${state.name} was not registered, see the messages above`);
     }
     this.registered = true;
+    this.registeredClusters = clusters;
     this.information = JSON.stringify([state.name, state.model, state.firmware]);
     // a cached accessory keeps its old state
     this.sent.clear();
@@ -100,10 +105,22 @@ abstract class SalusMatterAccessory implements ThermostatView {
     for (const [cluster, attributes] of Object.entries(clusters)) {
       const json = JSON.stringify(attributes);
       if (this.sent.get(cluster) !== json) {
-        this.sent.set(cluster, json);
         await this.matter.updateAccessoryState(this.uuid, cluster, attributes);
+        if (await this.hasState(cluster, attributes)) {
+          this.sent.set(cluster, json);
+        } else {
+          this.sent.delete(cluster); // tried again with the next poll
+        }
       }
     }
+  }
+
+  /** Homebridge only logs it if an update fails. */
+  private async hasState(cluster: string, attributes: Record<string, unknown>) {
+    const state = await this.matter.getAccessoryState(this.uuid, cluster);
+    return state !== undefined && Object.entries(attributes)
+      // Matter adds values to objects
+      .every(([name, value]) => (typeof value === 'object' && value !== null) || state[name] === value);
   }
 
   /** The state of a cluster was changed by a controller, so it has to be sent again. */
@@ -144,8 +161,15 @@ export class HumidityMatterAccessory extends SalusMatterAccessory {
 
 /** Shows a thermostat with Matter. */
 export class ThermostatMatterAccessory extends SalusMatterAccessory {
+  private state?: ThermostatState;
+
   constructor(matter: MatterAPI, log: Logger, uuid: string, cached: boolean, private readonly thermostat: Thermostat) {
     super(matter, log, uuid, cached);
+  }
+
+  update(state: ThermostatState) {
+    this.state = state;
+    super.update(state);
   }
 
   protected getAccessory(state: ThermostatState): MatterAccessory {
@@ -231,6 +255,10 @@ export class ThermostatMatterAccessory extends SalusMatterAccessory {
 
   private fromSystemMode(systemMode: number): Mode {
     const { SystemMode } = this.matter.types.Thermostat;
+    // auto is shown as heating or cooling, so these have to switch it on again
+    if (systemMode !== SystemMode.Off && this.state?.mode === 'off' && this.state.activeMode === 'auto') {
+      return 'auto';
+    }
     switch (systemMode) {
       case SystemMode.Off:
         return 'off';

@@ -170,25 +170,34 @@ export class SalusSQ610HomebridgePlatform implements DynamicPlatformPlugin {
 
   private handleDevices(salusConnect: SalusConnect, devices: DeviceWithProps[], readAt: number) {
     for (const device of devices) {
-      const uuid = this.uuidOf(device);
-      const { deviceName } = device.device;
-      this.missingPolls.delete(uuid);
-      const accessory = this.accessories.find(accessory => accessory.UUID === uuid);
-      if (!accessory) {
-        this.addAccessory(salusConnect, uuid, device, readAt);
-        continue;
+      try {
+        this.handleDevice(salusConnect, device, readAt);
+      } catch (e) {
+        // must not stop the updates of the other thermostats
+        this.log.error(`Could not update ${device.device.deviceName}: ${e instanceof Error ? e.message : e}`);
       }
-      if (accessory.displayName !== deviceName) {
-        accessory.updateDisplayName(deviceName);
-        this.api.updatePlatformAccessories([accessory]);
-      }
-      this.thermostats.get(uuid)?.update(device, readAt);
     }
 
     const presentUUIDs = new Set(devices.map(device => this.uuidOf(device)));
     for (const accessory of this.accessories.filter(accessory => !presentUUIDs.has(accessory.UUID))) {
       this.handleMissingAccessory(accessory);
     }
+  }
+
+  private handleDevice(salusConnect: SalusConnect, device: DeviceWithProps, readAt: number) {
+    const uuid = this.uuidOf(device);
+    const { deviceName } = device.device;
+    this.missingPolls.delete(uuid);
+    const accessory = this.accessories.find(accessory => accessory.UUID === uuid);
+    if (!accessory) {
+      this.addAccessory(salusConnect, uuid, device, readAt);
+      return;
+    }
+    if (accessory.displayName !== deviceName) {
+      accessory.updateDisplayName(deviceName);
+      this.api.updatePlatformAccessories([accessory]);
+    }
+    this.thermostats.get(uuid)?.update(device, readAt);
   }
 
   private uuidOf(device: DeviceWithProps) {

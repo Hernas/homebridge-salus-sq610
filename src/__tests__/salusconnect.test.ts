@@ -37,6 +37,8 @@ describe('SalusConnect', () => {
     ['{"ShortID_d": 1}', '{"ShortID_d": 1}'],
     ['12', '12'],
     ['', '001e5e0900000001'],
+    [' ', '001e5e0900000001'],
+    ['{"deviceName": " / "}', '001e5e0900000001'],
   ])('reads the name from %s', async (name, expected) => {
     const device = thermostat(1);
     device.sZDO.DeviceName = name;
@@ -80,6 +82,22 @@ describe('retries', () => {
     gateway.hangNext = 1;
     await salus.setProperty(device.device, Props.SetHeatingSetpoint, 2100);
     expect(gateway.writes.length).toBe(2);
+  });
+
+  it('makes no second attempt after the deadline', async () => {
+    const [device] = await salus.getDevices();
+    gateway.requests.length = 0;
+    gateway.hangNext = 1;
+    await expect(salus.setProperty(device.device, Props.SetHeatingSetpoint, 2100, performance.now() + 1000))
+      .rejects.toThrow(GatewayConnectionError);
+    expect(gateway.writes.length).toBe(1);
+  });
+
+  it('still makes the first attempt after the deadline', async () => {
+    const [device] = await salus.getDevices();
+    gateway.requests.length = 0;
+    await salus.setProperty(device.device, Props.SetHeatingSetpoint, 2100, performance.now() - 1000);
+    expect(gateway.writes.length).toBe(1);
   });
 
   it('gives up after the second attempt and keeps the cause', async () => {

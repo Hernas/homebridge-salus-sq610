@@ -15,6 +15,10 @@ export class FakeMatter {
   public readonly updates: [string, string, any][] = [];
   public readonly unregistered: string[] = [];
   public registerError?: Error;
+  /** Number of updates that fail, Homebridge only logs that. */
+  public failUpdates = 0;
+  /** Updates of clusters the accessory was registered without, Homebridge logs an error for each. */
+  public readonly unknownClusters: string[] = [];
   /** Homebridge only logs it if it refuses an accessory. */
   public refuse = false;
   /** Accessories Homebridge restored from the last run. */
@@ -61,12 +65,20 @@ export class FakeMatter {
   });
 
   async getAccessoryState(uuid: string, cluster: string) {
-    return this.accessories.get(uuid)?.clusters[cluster];
+    return this.state(uuid, cluster);
   }
 
   async updateAccessoryState(uuid: string, cluster: string, attributes: any) {
     this.updates.push([uuid, cluster, attributes]);
+    if (this.failUpdates > 0) {
+      this.failUpdates--;
+      return;
+    }
     const clusters = this.accessories.get(uuid)?.clusters ?? this.restored.get(uuid);
+    if (!clusters[cluster] && cluster !== 'bridgedDeviceBasicInformation') {
+      this.unknownClusters.push(cluster);
+      return;
+    }
     clusters[cluster] = { ...clusters[cluster], ...attributes };
   }
 

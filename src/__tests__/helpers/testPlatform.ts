@@ -71,6 +71,12 @@ export class TestPlatform {
     await this.idle();
   }
 
+  /** Lets the clock of the platform go on, timers are not affected. */
+  advance(ms: number) {
+    const now = Date.now() + ms;
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+  }
+
   /** Waits for the running poll and the Matter calls it caused. */
   async idle() {
     while ((this.platform as any).pollRunning) {

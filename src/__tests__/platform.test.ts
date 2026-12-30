@@ -64,6 +64,19 @@ describe('polling', () => {
     expect(test.registered.length).toBe(2);
   });
 
+  it('updates the other thermostats if one fails', async () => {
+    const devices = [thermostat(1), thermostat(2)];
+    await test.setup(devices);
+    await test.launch();
+    jest.spyOn(test.platform.accessories[0], 'getService').mockImplementation(() => {
+      throw new Error('broken');
+    });
+    devices[1].sIT600TH.LocalTemperature_x100 = 1900;
+    await test.poll();
+    expect(await test.read(devices[1], CurrentTemperature)).toBe(19);
+    expect(test.log.error).toHaveBeenCalledWith(expect.stringContaining('broken'));
+  });
+
   it('reuses cached accessories', async () => {
     await test.setup([thermostat(1)]);
     test.addCachedAccessory('Room 1', uuidOf(thermostat(1)));

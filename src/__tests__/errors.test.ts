@@ -1,14 +1,17 @@
 import { thermostat } from './helpers/devices';
 import { TestPlatform, hap, uuidOf } from './helpers/testPlatform';
 
-const { CurrentTemperature, TargetTemperature } = hap.Characteristic;
+const { CurrentTemperature, TargetTemperature, TemperatureDisplayUnits } = hap.Characteristic;
 const { SERVICE_COMMUNICATION_FAILURE, NOT_ALLOWED_IN_CURRENT_STATE } = hap.HAPStatus;
 
 let test: TestPlatform;
 beforeEach(() => {
   test = new TestPlatform();
 });
-afterEach(() => test.teardown());
+afterEach(async () => {
+  jest.restoreAllMocks();
+  await test.teardown();
+});
 
 async function pollTimes(count: number) {
   for (let i = 0; i < count; i++) {
@@ -32,9 +35,17 @@ describe('no response', () => {
     await test.poll();
     await expect(test.read(device, CurrentTemperature)).rejects.toBe(SERVICE_COMMUNICATION_FAILURE);
 
+    // also if another thermostat causes a poll right after that
+    test.advance(5_000);
+    await test.poll();
+    await expect(test.read(device, CurrentTemperature)).rejects.toBe(SERVICE_COMMUNICATION_FAILURE);
+
     device.sIT600TH.LocalTemperature_x100 = 1950;
+    test.advance(10_000);
     await test.poll();
     expect(await test.read(device, CurrentTemperature)).toBe(19.5);
+    // is never part of the gateway data
+    expect(await test.read(device, TemperatureDisplayUnits)).toBe(TemperatureDisplayUnits.CELSIUS);
   });
 
   it('is shown after 3 failed polls in a row', async () => {
@@ -48,7 +59,9 @@ describe('no response', () => {
     expect(test.log.error).toHaveBeenCalledTimes(1);
 
     test.gateway.httpStatus = 200;
-    await pollTimes(2);
+    await test.poll();
+    test.advance(15_000);
+    await test.poll();
     expect(await test.read(thermostat(1), CurrentTemperature)).toBe(20.5);
   });
 
@@ -119,6 +132,17 @@ describe('setting the temperature', () => {
     await test.launch();
     await expect(test.write(thermostat(1), TargetTemperature, 21)).rejects.toBe(NOT_ALLOWED_IN_CURRENT_STATE);
     expect(test.gateway.writes).toEqual([]);
+    // the error is only the answer to the write
+    await new Promise(resolve => setImmediate(resolve));
+    expect(await test.read(thermostat(1), TargetTemperature)).toBe(18);
+  });
+
+  it('keeps the order of changes if the first one needs a second attempt', async () => {
+    await test.setup([thermostat(1)]);
+    await test.launch();
+    test.gateway.failNext = 1;
+    await Promise.all([test.write(thermostat(1), TargetTemperature, 21), test.write(thermostat(1), TargetTemperature, 22)]);
+    expect(test.gateway.writes.map(write => write.SetHeatingSetpoint_x100)).toEqual([2100, 2100, 2200]);
   });
 
   it('reports a failure after the second attempt', async () => {
@@ -134,5 +158,7 @@ describe('setting the temperature', () => {
     await test.launch();
     await expect(test.write(thermostat(1), TargetTemperature, 21)).rejects.toBe(SERVICE_COMMUNICATION_FAILURE);
     expect(test.gateway.writes).toEqual([]);
+    await new Promise(resolve => setImmediate(resolve));
+    await expect(test.read(thermostat(1), TargetTemperature)).rejects.toBe(SERVICE_COMMUNICATION_FAILURE);
   });
 });

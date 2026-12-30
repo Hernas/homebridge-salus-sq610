@@ -1,4 +1,4 @@
-import type { API, Characteristic, PlatformAccessory, Service } from 'homebridge';
+import type { API, Characteristic, PlatformAccessory, Service, WithUUID } from 'homebridge';
 import { ThermostatError } from './errors';
 import type { Mode, SetpointLimits, Thermostat, ThermostatState, ThermostatView } from './Thermostat';
 
@@ -8,6 +8,7 @@ export class SalusSQ610Accessory implements ThermostatView {
   private readonly Characteristic: typeof Characteristic;
   private readonly service: Service;
   private batteryService?: Service;
+  private unreachable = false;
   // the values of TargetHeatingCoolingState
   private readonly modes: Mode[] = ['off', 'heat', 'cool', 'auto'];
 
@@ -28,11 +29,11 @@ export class SalusSQ610Accessory implements ThermostatView {
     this.service.getCharacteristic(CurrentTemperature).setProps({ minValue: -100, maxValue: 100, minStep: 0.1 });
     this.service.getCharacteristic(TargetTemperature)
       .setProps({ minValue: 5, maxValue: 40, minStep: 0.5 })
-      .onSet(value => this.write(() => this.thermostat.setTemperature(Number(value) * 100)));
+      .onSet(value => this.write(TargetTemperature, () => this.thermostat.setTemperature(Number(value) * 100)));
     this.service.getCharacteristic(TargetHeatingCoolingState)
       // versions before 3.1.0 cached it as read-only
       .setProps({ perms: [api.hap.Perms.PAIRED_READ, api.hap.Perms.PAIRED_WRITE, api.hap.Perms.NOTIFY] })
-      .onSet(value => this.write(() => this.thermostat.setMode(this.modes[Number(value)])));
+      .onSet(value => this.write(TargetHeatingCoolingState, () => this.thermostat.setMode(this.modes[Number(value)])));
   }
 
   update(state: ThermostatState) {
@@ -40,6 +41,11 @@ export class SalusSQ610Accessory implements ThermostatView {
       CurrentHeatingCoolingState, CurrentRelativeHumidity, CurrentTemperature, TargetTemperature,
     } = this.Characteristic;
     this.updateInformation(state);
+    if (this.unreachable) {
+      this.unreachable = false;
+      // also the characteristics that are not updated below, HomeKit keeps the error until there is a value
+      this.allCharacteristics().forEach(characteristic => this.clearError(characteristic));
+    }
 
     if (state.temperature !== undefined) {
       this.service.getCharacteristic(CurrentTemperature).updateValue(state.temperature / 100);
@@ -68,18 +74,30 @@ export class SalusSQ610Accessory implements ThermostatView {
   setUnreachable() {
     const { HapStatusError, HAPStatus } = this.api.hap;
     const error = new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    for (const characteristic of [...this.service.characteristics, ...this.batteryService?.characteristics ?? []]) {
-      if (characteristic.UUID !== this.Characteristic.Name.UUID) {
-        characteristic.updateValue(error);
-      }
-    }
+    this.unreachable = true;
+    this.allCharacteristics().forEach(characteristic => characteristic.updateValue(error));
+  }
+
+  private allCharacteristics(): Characteristic[] {
+    return [...this.service.characteristics, ...this.batteryService?.characteristics ?? []]
+      .filter(characteristic => characteristic.UUID !== this.Characteristic.Name.UUID);
+  }
+
+  private clearError(characteristic: Characteristic) {
+    characteristic.updateValue(characteristic.value);
   }
 
   /** Runs a change and reports a failure to HomeKit. */
-  private async write(change: () => Promise<void>) {
+  private async write(type: WithUUID<new () => Characteristic>, change: () => Promise<void>) {
     try {
       await change();
     } catch (e) {
+      // HomeKit would also answer reads with the error of this write
+      setImmediate(() => {
+        if (!this.unreachable) {
+          this.clearError(this.service.getCharacteristic(type));
+        }
+      });
       const { HapStatusError, HAPStatus } = this.api.hap;
       throw new HapStatusError(e instanceof ThermostatError && e.reason === 'not-allowed'
         ? HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE

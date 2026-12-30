@@ -71,6 +71,9 @@ export class DeviceWithProps {
   }
 }
 
+// a late first attempt is still made, so a change is not dropped only because many are waiting
+const MIN_TIMEOUT = 2000;
+
 export class SalusConnect {
   private host: string;
   private eu_id: string;
@@ -94,14 +97,17 @@ export class SalusConnect {
   /**
    * Sends a request to the gateway, one at a time. A second attempt is made if the gateway could not be reached. It is
    * queued again, so requests that are already waiting are not held up by it.
+   *
+   * With a `deadline` (in terms of `performance.now()`) the timeouts are shortened to meet it, and there is no second
+   * attempt if it is too close.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async makeEncryptedRequest(command: string, requestBody: any) {
-    const attempt = () => this.queue.add(() => this.sendRequest(command, requestBody));
+  async makeEncryptedRequest(command: string, requestBody: any, deadline = Infinity) {
+    const attempt = () => this.queue.add(() => this.sendRequest(command, requestBody, deadline));
     try {
       return await attempt();
     } catch (e) {
-      if (!(e instanceof GatewayConnectionError)) {
+      if (!(e instanceof GatewayConnectionError) || deadline - performance.now() < MIN_TIMEOUT) {
         throw e;
       }
       this.log?.debug(`${e.message}, trying again`);
@@ -110,10 +116,10 @@ export class SalusConnect {
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async sendRequest(command: string, requestBody: any) {
+  private async sendRequest(command: string, requestBody: any, deadline: number) {
     let responseJson;
     if (!this.protocol) {
-      const detected = await this.detectProtocol();
+      const detected = await this.detectProtocol(deadline);
       this.protocol = detected.protocol;
       if (command === 'read' && requestBody?.requestAttr === 'readall') {
         // detection already did this request
@@ -122,7 +128,7 @@ export class SalusConnect {
     }
 
     try {
-      responseJson ??= await this.exchange(this.protocol, command, requestBody);
+      responseJson ??= await this.exchange(this.protocol, command, requestBody, deadline);
     } catch (e) {
       if (!(e instanceof GatewayConnectionError || e instanceof GatewayHttpError)) {
         // the gateway may have been updated while running, detect again on the next request
@@ -139,14 +145,14 @@ export class SalusConnect {
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async exchange(protocol: GatewayProtocol, command:string, requestBody:any) {
+  private async exchange(protocol: GatewayProtocol, command:string, requestBody:any, deadline: number) {
     const requestUrl = `http://${this.host}/deviceid/${command}`;
     const requestBodyJson = JSON.stringify(requestBody);
 
     //this.log?.debug(`Gateway request: POST ${requestUrl}\n${requestBodyJson}\n`);
     const data = protocol.encrypt(requestBodyJson);
 
-    const responseBytes = await this.post(requestUrl, data);
+    const responseBytes = await this.post(requestUrl, data, deadline);
     const trailer = getFrame33Trailer(responseBytes);
     if (trailer) {
       throw new UnsupportedProtocolFrameError(trailer);
@@ -158,7 +164,8 @@ export class SalusConnect {
     return JSON.parse(responseJsonString);
   }
 
-  private async post(url: string, body: Buffer): Promise<Buffer> {
+  private async post(url: string, body: Buffer, deadline: number): Promise<Buffer> {
+    const timeout = Math.round(Math.min(this.timeout, Math.max(MIN_TIMEOUT, deadline - performance.now())));
     let response: Response;
     let responseBody: ArrayBuffer;
     try {
@@ -166,12 +173,12 @@ export class SalusConnect {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: new Uint8Array(body),
-        signal: AbortSignal.timeout(this.timeout), // also covers reading the body
+        signal: AbortSignal.timeout(timeout), // also covers reading the body
       });
       responseBody = await response.arrayBuffer();
     } catch (e) {
       const reason = e instanceof Error && e.name === 'TimeoutError'
-        ? `no answer within ${this.timeout / 1000}s`
+        ? `no answer within ${timeout / 1000}s`
         : 'check if you have specified host/IP address correctly';
       throw new GatewayConnectionError(`Could not reach the iT600 gateway at ${this.host}: ${reason}`, e);
     }
@@ -183,12 +190,12 @@ export class SalusConnect {
 
   // Gateway firmware versions use different encryption, try each known protocol and keep the one that works.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async detectProtocol(): Promise<{ protocol: GatewayProtocol; response: any }> {
+  private async detectProtocol(deadline: number): Promise<{ protocol: GatewayProtocol; response: any }> {
     let sawProtocolFrame = false;
     let httpError: GatewayHttpError | undefined;
     for (const protocol of getCandidateProtocols(this.eu_id)) {
       try {
-        const response = await this.exchange(protocol, 'read', { 'requestAttr': 'readall' });
+        const response = await this.exchange(protocol, 'read', { 'requestAttr': 'readall' }, deadline);
         this.log?.info(`Connected to gateway using ${protocol.name} encryption`);
         return { protocol, response };
       } catch (e) {
@@ -255,10 +262,11 @@ export class SalusConnect {
     } catch {
       // plain text
     }
-    return String(name).trim().replaceAll('/', ' ');
+    // HomeKit does not accept an empty name
+    return String(name).replaceAll('/', ' ').trim() || String(props.UniID);
   }
 
-  async setProperty(device: Device, prop: Props, value: CharacteristicValue): Promise<void> {
+  async setProperty(device: Device, prop: Props, value: CharacteristicValue, deadline?: number): Promise<void> {
     const response = await this.makeEncryptedRequest('write',
       {
         'requestAttr': 'write',
@@ -272,7 +280,7 @@ export class SalusConnect {
             [prop]: value,
           },
         }],
-      });
+      }, deadline);
     this.log?.debug(`Response: ${JSON.stringify(response, undefined, 4)}`);
   }
 }

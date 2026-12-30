@@ -18,6 +18,8 @@ export class FakeGateway {
   public failNext = 0;
   /** Number of requests that are left hanging until the client gives up. */
   public hangNext = 0;
+  /** Drops the write requests with these thermostat values. */
+  public failWrite?: (values: any) => boolean;
   public httpStatus = 200;
   public maxParallel = 0;
 
@@ -39,7 +41,9 @@ export class FakeGateway {
         return;
       }
       this.requests.push(request);
-      if (this.failNext > 0) {
+      if (request.command === 'write' && this.failWrite?.(request.body.id[0].sIT600TH)) {
+        req.socket.destroy();
+      } else if (this.failNext > 0) {
         this.failNext--;
         req.socket.destroy();
       } else if (this.hangNext > 0) {
